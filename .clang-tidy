@@ -1,0 +1,27 @@
+# clang-tidy 配置：只启用"静态分析器 + bugprone"两类。
+#
+# 不用 clang-tidy 的全部检查：默认集里 readability/modernize 的大量风格项与
+# 本项目"显式、少抽象"的写法冲突，且 clang-format 已负责排版；这里只关心
+# 静态分析器能证明的缺陷（泄漏、空指针、未初始化）与 bugprone 的语义陷阱。
+#
+# 关闭的两项属于结构性误报源：
+#   bugprone-easily-swappable-parameters —— 协议 API 相邻同型参数很多
+#     （content/encoding、host/port 这一类），拆参数对象只会把复杂度搬个地方；
+#   bugprone-lambda-function-name —— LOG_* 宏展开 __FUNCTION__，在 lambda 里
+#     必然得到 operator()。这是宏的固有形态，不是缺陷。
+# 其余告警必须修掉或就地写 NOLINT(理由)，不允许按目录/baseline 整体豁免。
+Checks: >
+  -*,
+  clang-analyzer-*,
+  -clang-analyzer-optin.*,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-lambda-function-name
+
+# 只报告本项目头文件里的问题；third_party（spdlog/fmt/nlohmann）与系统头不报。
+# 同时接受 / 与 \：Windows 上 clang-tidy 输出的路径两种分隔符混用。
+HeaderFilterRegex: '^.*tyke[\\/]+(include|src)[\\/]+tyke[\\/]+.*$'
+
+# 分析器要靠编译参数才能理解 MSVC 的 STL，因此需要 compile_commands.json
+# （Ninja/Makefile 生成器：-DCMAKE_EXPORT_COMPILE_COMMANDS=ON）。
+# run_all.py 的 tidy 套件在找不到数据库时会用内置的最小参数集兜底。

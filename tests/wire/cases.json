@@ -1,0 +1,251 @@
+{
+  "_doc": [
+    "tyke 三方（C++/Go/Rust）字节级对拍用例。",
+    "expect 为 null 表示『只要求三方结论一致，不预设期望』——用于发现未知分歧。",
+    "由 tests/wire_driver.py 驱动；新增用例请同时考虑正例/负例/边界三类。"
+  ],
+  "cases": [
+    {
+      "name": "ok_basic",
+      "kind": "bytes",
+      "hex": "54594b4501000000010000000000000000000000110000000a0000007b226d6f64756c65223a2264656d6f227d68656c6c6f2074796b65",
+      "expect": {
+        "outcome": "ok",
+        "consumed": 55,
+        "msg_type": 1,
+        "metadata_len": 17,
+        "content_len": 10
+      }
+    },
+    {
+      "name": "ok_empty_meta_and_content",
+      "kind": "bytes",
+      "hex": "54594b45010000000100000000000000000000000000000000000000",
+      "expect": {
+        "outcome": "ok",
+        "consumed": 28,
+        "metadata_len": 0,
+        "content_len": 0
+      },
+      "note": "空元数据段：三方都必须接受（C++/Go 的历史行为待确认）"
+    },
+    {
+      "name": "ok_meta_empty_object",
+      "kind": "bytes",
+      "hex": "54594b450200000001000000000000000000000002000000000000007b7d",
+      "expect": {
+        "outcome": "ok",
+        "consumed": 30,
+        "metadata_len": 2
+      }
+    },
+    {
+      "name": "ok_unicode_meta",
+      "kind": "bytes",
+      "hex": "54594b450100000001000000000000000000000014000000000000007b226e6f7465223a22e4b8ade696873c263e227d",
+      "expect": {
+        "outcome": "ok",
+        "consumed": 48,
+        "metadata_len": 20
+      },
+      "note": "含中文与 <>&：只影响编码字节（Go 会 HTML 转义），解码侧必须一致"
+    },
+    {
+      "name": "ok_nested_meta",
+      "kind": "bytes",
+      "hex": "54594b45010000000100000000000000000000001d000000000000007b22782d637573746f6d223a7b2261223a312c2262223a747275657d7d",
+      "expect": {
+        "outcome": "ok",
+        "consumed": 57,
+        "metadata_len": 29
+      }
+    },
+    {
+      "name": "ok_null_and_bool",
+      "kind": "bytes",
+      "hex": "54594b450300000001000000000000000000000016000000000000007b226e696c223a6e756c6c2c2262223a66616c73657d",
+      "expect": {
+        "outcome": "ok",
+        "consumed": 50
+      }
+    },
+    {
+      "name": "ok_trailing_garbage",
+      "kind": "bytes",
+      "hex": "54594b4501000000010000000000000000000000110000000a0000007b226d6f64756c65223a2264656d6f227d68656c6c6f2074796b6565787472612d62797465732d6166746572",
+      "expect": {
+        "outcome": "ok",
+        "consumed": 55
+      },
+      "note": "多余尾部字节不得影响首条消息的解析"
+    },
+    {
+      "name": "ok_reserved_nonzero",
+      "kind": "bytes",
+      "hex": "54594b450100000001000000efbeadde07000000110000000a0000007b226d6f64756c65223a2264656d6f227d68656c6c6f2074796b65",
+      "expect": {
+        "outcome": "ok",
+        "consumed": 55
+      },
+      "note": "保留字非零：C++/Go 都不拒收，Rust 必须一致（否则单边断连）"
+    },
+    {
+      "name": "ok_unknown_msg_type_99",
+      "kind": "bytes",
+      "hex": "54594b456300000001000000000000000000000002000000000000007b7d",
+      "expect": {
+        "outcome": "ok",
+        "consumed": 30,
+        "msg_type": 99
+      },
+      "note": "未知消息类型：只要求三方结论一致（不预设）"
+    },
+    {
+      "name": "bad_magic",
+      "kind": "bytes",
+      "hex": "584b455401000000010000000000000000000000110000000a0000007b226d6f64756c65223a2264656d6f227d68656c6c6f2074796b65",
+      "expect": {
+        "outcome": "invalid",
+        "discard": 28
+      },
+      "note": "魔数错只丢 28 字节，好让后续字节重新同步"
+    },
+    {
+      "name": "bad_version_0_full_body",
+      "kind": "bytes",
+      "hex": "54594b4501000000000000000000000000000000110000000a0000007b226d6f64756c65223a2264656d6f227d68656c6c6f2074796b65",
+      "expect": {
+        "outcome": "invalid",
+        "discard": 55
+      },
+      "note": "版本 0 且数据齐备 → 三方都丢整帧 55 字节"
+    },
+    {
+      "name": "bad_version_0_truncated_header_only",
+      "kind": "bytes",
+      "hex": "54594b4501000000000000000000000000000000110000000a000000",
+      "expect": {
+        "outcome": "invalid",
+        "discard": 28
+      },
+      "note": "声明 55 但只有 28 可用 → 丢弃量必须按可用字节截断，不得越界"
+    },
+    {
+      "name": "bad_version_7_full_body",
+      "kind": "bytes",
+      "hex": "54594b4501000000070000000000000000000000110000000a0000007b226d6f64756c65223a2264656d6f227d68656c6c6f2074796b65",
+      "expect": {
+        "outcome": "invalid",
+        "discard": 55
+      },
+      "note": "数据齐备 → 丢整帧"
+    },
+    {
+      "name": "meta_len_over_limit",
+      "kind": "bytes",
+      "hex": "54594b45010000000100000000000000000000000100040000000000",
+      "expect": {
+        "outcome": "invalid",
+        "discard": 28
+      }
+    },
+    {
+      "name": "content_len_over_limit",
+      "kind": "bytes",
+      "hex": "54594b45010000000100000000000000000000000000000001001000",
+      "expect": {
+        "outcome": "invalid",
+        "discard": 28
+      }
+    },
+    {
+      "name": "short_empty",
+      "kind": "bytes",
+      "hex": "",
+      "expect": {
+        "outcome": "incomplete",
+        "discard": 0
+      }
+    },
+    {
+      "name": "short_27_bytes",
+      "kind": "bytes",
+      "hex": "54594b4501000000010000000000000000000000110000000a0000",
+      "expect": {
+        "outcome": "incomplete",
+        "discard": 0
+      }
+    },
+    {
+      "name": "body_truncated",
+      "kind": "bytes",
+      "hex": "54594b4501000000010000000000000000000000110000000a0000007b226d6f64756c65223a2264",
+      "expect": {
+        "outcome": "incomplete",
+        "discard": 0
+      },
+      "note": "头齐但体不齐：等更多数据，绝不丢弃"
+    },
+    {
+      "name": "meta_not_json",
+      "kind": "bytes",
+      "hex": "54594b4501000000010000000000000000000000040000000000000023232323",
+      "expect": {
+        "outcome": "invalid",
+        "discard": 32
+      },
+      "note": "元数据不是 JSON：三方丢弃量是否一致？"
+    },
+    {
+      "name": "meta_not_object",
+      "kind": "bytes",
+      "hex": "54594b450100000001000000000000000000000005000000000000005b312c325d",
+      "expect": {
+        "outcome": "invalid",
+        "discard": 33
+      },
+      "note": "元数据是合法 JSON 但不是对象"
+    },
+    {
+      "name": "meta_invalid_utf8",
+      "kind": "bytes",
+      "hex": "54594b450100000001000000000000000000000009000000000000007b2261223a22ff227d",
+      "expect": {
+        "outcome": "invalid",
+        "discard": 37
+      },
+      "note": "元数据含非法 UTF-8 → 三方都拒收并丢整帧（Go 侧曾静默替换为 U+FFFD，已修）"
+    },
+    {
+      "name": "content_empty_meta_present",
+      "kind": "bytes",
+      "hex": "54594b450100000001000000000000000000000007000000000000007b2261223a317d",
+      "expect": {
+        "outcome": "ok",
+        "consumed": 35,
+        "msg_type": 1
+      }
+    },
+    {
+      "name": "ok_binary_content_invalid_utf8",
+      "kind": "bytes",
+      "hex": "54594b4501000000010000000000000000000000070000000a0000007b2261223a317dfffe008062696e617279",
+      "expect": {
+        "outcome": "ok",
+        "consumed": 45,
+        "content_len": 10
+      },
+      "note": "内容段是二进制，非法 UTF-8 必须照收（只有元数据要求合法 UTF-8）"
+    },
+    {
+      "name": "meta_invalid_utf8_in_key",
+      "kind": "bytes",
+      "hex": "54594b450100000001000000000000000000000007000000000000007b22ff223a317d",
+      "expect": {
+        "outcome": "invalid",
+        "discard": 35
+      },
+      "note": "非法 UTF-8 出现在键名上，同样必须拒收"
+    }
+  ]
+}

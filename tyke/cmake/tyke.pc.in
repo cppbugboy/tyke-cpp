@@ -1,0 +1,11 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: tyke
+Description: Tyke - cross-platform local IPC framework (named pipe / unix domain socket)
+Version: @PROJECT_VERSION@
+Cflags: -I${includedir} -std=c++17
+Libs: -L${libdir} -ltyke
+Libs.private: @TYKE_PC_LIBS_PRIVATE@

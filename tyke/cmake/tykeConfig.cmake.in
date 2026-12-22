@@ -1,0 +1,44 @@
+@PACKAGE_INIT@
+
+# ---------------------------------------------------------------------------
+# tykeConfig.cmake —— tyke 作为独立三方库的 CMake 包入口（T6）
+#
+# 使用方式：
+#   find_package(tyke 1.0 CONFIG REQUIRED)
+#   target_link_libraries(my_app PRIVATE tyke::tyke)
+#
+# 依赖策略：
+#   tyke 的公开头文件需要 spdlog / fmt / nlohmann_json。
+#   默认构建会把这几套头文件随包安装到 ${PACKAGE_PREFIX_DIR}/include 下，
+#   因此使用方无需自己准备依赖（与常见"header-only 依赖一律随包"的做法一致）。
+#   若安装时关闭了 TYKE_INSTALL_THIRD_PARTY_HEADERS，则使用方必须自行提供
+#   这些头文件（例如通过 vcpkg/conan 的 spdlog、nlohmann_json）。
+# ---------------------------------------------------------------------------
+
+# L1：导出目标上带 Threads::Threads（PUBLIC 依赖），因此包入口必须先把它
+# 解析出来，否则使用方 find_package(tyke) 后会在生成阶段报
+# "Target tyke::tyke links to Threads::Threads but the target was not found"。
+#
+# 这是"使用契约"，不能省：静态库形态下 libpthread 不会被打进 libtyke.a，
+# 缺了它使用方链接期就报 undefined reference to `pthread_create`。
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+
+include("${CMAKE_CURRENT_LIST_DIR}/tykeTargets.cmake")
+
+# 兼容写法：老代码里可能直接写 tyke::tyke_static / tyke::tyke_shared。
+if(TARGET tyke::tyke_static AND NOT TARGET tyke::tyke)
+    add_library(tyke::tyke ALIAS tyke::tyke_static)
+endif()
+
+set(tyke_FOUND TRUE)
+set(TYKE_FOUND TRUE)
+
+# 供使用方查询：头文件所在目录（含随包的第三方头文件）。
+set_and_check(TYKE_INCLUDE_DIR "@PACKAGE_CMAKE_INSTALL_INCLUDEDIR@")
+set(TYKE_INCLUDE_DIRS "${TYKE_INCLUDE_DIR}")
+
+# 版本信息（由 tykeConfigVersion.cmake 负责版本比较，这里只做展示/查询用）。
+set(TYKE_VERSION "@PROJECT_VERSION@")
+
+check_required_components(tyke)
