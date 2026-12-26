@@ -34,6 +34,8 @@
     #include <windows.h>
 
     #include "tyke/ipc/ipc_dispatch_queue.h"
+    #include "tyke/ipc/ipc_budget.h"
+    #include "tyke/common/transport_hook.h"
 
 namespace tyke
 {
@@ -134,6 +136,12 @@ namespace tyke
 
         BoolResult Write(const void *data, const size_t size, const uint32_t timeout_ms) override
         {
+            if (size > static_cast<size_t>(kProtocolMaxMessageLen))
+            {
+                return Status::Err(InternalErrorCode::kMessageTooLarge,
+                                   "message size " + std::to_string(size) + " exceeds limit " +
+                                       std::to_string(kProtocolMaxMessageLen));
+            }
             bool expected = false;
             if (!in_use_.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
                 return Status::Err("connection busy: concurrent operation detected");
@@ -321,20 +329,20 @@ namespace tyke
                     frame_state_ = frames->NewConnection();
                 }
                 auto outcome = frames->ConsumeClient(*frame_state_, raw_buf_, plain_buf_);
-                if (outcome.failed)
+                // 逐条交付本轮解析出的逻辑消息（批量帧按子消息边界拆分）；
+                // 错误前已完整解析的消息仍然先交付，再返回错误结束读循环。
+                for (const auto &msg : outcome.messages)
                 {
-                    return ReadLoopResult::Error(outcome.error);
-                }
-                if (outcome.got_message)
-                {
-                    if (callback(plain_buf_))
+                    if (callback(msg))
                     {
                         plain_buf_.clear();
                         return ReadLoopResult::StoppedByCallback();
                     }
-                    // 回调返回 false 表示继续读取，必须清空已交付的数据，
-                    // 否则下一轮 callback 会收到累积的重复数据（与 Go 实现对齐）
-                    plain_buf_.clear();
+                }
+                plain_buf_.clear();
+                if (outcome.failed)
+                {
+                    return ReadLoopResult::Error(outcome.error);
                 }
             }
             // 正常不可达：0 字节读已在上面按 kPeerClosed 返回。
@@ -526,6 +534,10 @@ namespace tyke
             /// 不能用 `pipe != INVALID_HANDLE_VALUE` 代替——HANDLE 值在
             /// CloseHandle 之后会被系统立刻复用，判断会假阳性。
             std::atomic<bool> closed{false};
+            /// @brief 豁免逃生：该连接不占用跨连接/进程预算（由 SetConnectionExempt 设置）。
+            std::atomic<bool> exempt{false};
+            /// @brief 该连接已向跨连接/进程写预算保留的字节数（由 write_mutex 保护）。
+            size_t reserved = 0;
 
             /// @brief 单次读缓冲
             std::vector<uint8_t> read_buf;
@@ -576,11 +588,11 @@ namespace tyke
             if (std::string detail; utils::ValidateServerName(server_name, &detail) !=
                                     utils::ServerNameError::kOk)
             {
-                return Status::Err("invalid server name '" + std::string(server_name) +
-                                   "': " + detail);
+                return Status::Err(InternalErrorCode::kInvalidArgument,
+                                   "invalid server name '" + std::string(server_name) + "': " + detail);
             }
             if (running_.load())
-                return Status::Err("server already running");
+                return Status::Err(InternalErrorCode::kAlreadyStarted, "server already running");
             if (frames == nullptr)
             {
                 return Status::Err("frame consumer is required");
@@ -588,9 +600,14 @@ namespace tyke
             frames_      = frames;
             callback_    = std::move(callback);
             server_name_ = std::string(R"(\\.\pipe\)") + std::string(server_name);
+            {
+                const ServerOptions options = CurrentOptions();
+                budget_.dispatch.set_limit(options.max_pending_bytes);
+                budget_.write.set_limit(options.max_pending_write_bytes);
+            }
             iocp_        = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 0);
             if (!iocp_)
-                return Status::Err("CreateIoCompletionPort failed");
+                return Status::Err(InternalErrorCode::kConnectFailed, "CreateIoCompletionPort failed");
             running_                             = true;
             constexpr size_t kMaxListenInstances = 255;
             {
@@ -626,8 +643,9 @@ namespace tyke
                 JoinAllWorkersAndWake(1);
                 CloseHandle(iocp_);
                 iocp_ = nullptr;
-                return Status::Err("no listening pipe instance could be created for " +
-                                   std::string(server_name));
+                return Status::Err(InternalErrorCode::kConnectFailed,
+                                   "no listening pipe instance could be created for " +
+                                       std::string(server_name));
             }
             return Status::Ok();
         }
@@ -651,6 +669,28 @@ namespace tyke
         {
             std::lock_guard<std::mutex> lock(options_mutex_);
             options_ = options;
+            budget_.dispatch.set_limit(options.max_pending_bytes);
+            budget_.write.set_limit(options.max_pending_write_bytes);
+        }
+
+        /** @brief 豁免逃生：该连接不占用跨连接/进程预算。 */
+        bool SetConnectionExempt(const ClientId id, const bool exempt) override
+        {
+            std::shared_ptr<ClientContext> ctx;
+            {
+                std::shared_lock<std::shared_mutex> lock(mutex_);
+                const auto it = clients_.find(id);
+                if (it == clients_.end())
+                    return false;
+                ctx = it->second;
+            }
+            ctx->exempt.store(exempt, std::memory_order_release);
+            return true;
+        }
+
+        [[nodiscard]] ServerBudgetSnapshot GetBudgetSnapshot() const override
+        {
+            return budget_.snapshot();
         }
 
         /** @brief 当前已启动的 I/O worker 数 */
@@ -706,6 +746,7 @@ namespace tyke
                         std::lock_guard<std::mutex> write_lock(ctx->write_mutex);
                         ctx->closed.store(true, std::memory_order_release);
                         ctx->writing = false;
+                        ReleaseWriteBudget(ctx, ctx->reserved);
                         ctx->ClearPending();
                         ctx->pending_write_bytes = 0; // 计数同步清零
                         if (ctx->pipe != INVALID_HANDLE_VALUE)
@@ -739,18 +780,24 @@ namespace tyke
 
         BoolResult SendToClient(const ClientId id, const std::vector<uint8_t> &data) override
         {
+            if (data.size() > static_cast<size_t>(kProtocolMaxMessageLen))
+            {
+                return Status::Err(InternalErrorCode::kMessageTooLarge,
+                                   "message size " + std::to_string(data.size()) + " exceeds limit " +
+                                       std::to_string(kProtocolMaxMessageLen));
+            }
             std::shared_ptr<ClientContext> ctx;
             {
                 std::shared_lock<std::shared_mutex> lock(mutex_);
                 const auto it = clients_.find(id);
                 if (it == clients_.end())
-                    return Status::Err("client not found: " + std::to_string(id));
+                    return Status::Err(InternalErrorCode::kNotFound, "client not found: " + std::to_string(id));
                 ctx = it->second;
             }
 
             // 锁外先做一次快速检查（只能挡住明显情况）。
             if (ctx->closed.load(std::memory_order_acquire))
-                return Status::Err("client already closed: " + std::to_string(id));
+                return Status::Err(InternalErrorCode::kPeerClosed, "client already closed: " + std::to_string(id));
 
             if (data.size() <= frame::kFragmentChunkSize)
             {
@@ -760,7 +807,7 @@ namespace tyke
                 // 进入 write_mutex 后再查一次——这一次才是权威判定，
                 // 因为 CloseClient 也是在 write_mutex 内把 closed 置真并关句柄。
                 if (ctx->closed.load(std::memory_order_acquire))
-                    return Status::Err("client already closed: " + std::to_string(id));
+                    return Status::Err(InternalErrorCode::kPeerClosed, "client already closed: " + std::to_string(id));
                 // 写队列字节上限。超限直接关掉慢读者，而不是无限缓冲。
                 const ServerOptions options = CurrentOptions();
                 const size_t write_cap      = options.max_pending_write_bytes_per_client;
@@ -771,14 +818,32 @@ namespace tyke
                              id, ctx->pending_write_bytes, frame.size(), write_cap);
                     lock.unlock();
                     CloseClient(ctx);
-                    return Status::Err("write queue full: " + std::to_string(id));
+                    return Status::Err(InternalErrorCode::kOverloaded, "write queue full: " + std::to_string(id));
+                }
+                const size_t total           = frame.size();
+                const bool exempt            = ctx->exempt.load(std::memory_order_acquire);
+                const bool is_overload_reply = g_overload_target == static_cast<const void *>(ctx.get());
+                if (!exempt && !is_overload_reply)
+                {
+                    if (!budget_.write.try_reserve(total))
+                    {
+                        return Status::Err(InternalErrorCode::kOverloaded,
+                                           "server write budget exhausted: " + std::to_string(id));
+                    }
+                    if (!ProcessBudget().try_reserve(total))
+                    {
+                        budget_.write.release(total);
+                        return Status::Err(InternalErrorCode::kOverloaded,
+                                           "process write budget exhausted: " + std::to_string(id));
+                    }
+                    ctx->reserved += total;
                 }
                 ctx->AppendPending(frame);
                 ctx->pending_write_bytes += frame.size();
                 if (!ctx->writing)
                 {
                     if (!StartWrite(ctx))
-                        return Status::Err("SendToClient: StartWrite failed");
+                        return Status::Err(InternalErrorCode::kWriteFailed, "SendToClient: StartWrite failed");
                 }
                 return Status::Ok();
             }
@@ -788,7 +853,7 @@ namespace tyke
             // 同小消息路径，超限时必须先解锁再走统一拆除。
             std::unique_lock<std::mutex> lock(ctx->write_mutex);
             if (ctx->closed.load(std::memory_order_acquire))
-                return Status::Err("client already closed: " + std::to_string(id));
+                return Status::Err(InternalErrorCode::kPeerClosed, "client already closed: " + std::to_string(id));
 
             // 分片路径同样受限。先算总帧长，别塞半截进队列。
             const size_t frag_total = [&data]() -> size_t {
@@ -810,7 +875,26 @@ namespace tyke
                          id, ctx->pending_write_bytes, frag_total, frag_cap);
                 lock.unlock();
                 CloseClient(ctx);
-                return Status::Err("write queue full: " + std::to_string(id));
+                return Status::Err(InternalErrorCode::kOverloaded, "write queue full: " + std::to_string(id));
+            }
+            {
+                const bool exempt            = ctx->exempt.load(std::memory_order_acquire);
+                const bool is_overload_reply = g_overload_target == static_cast<const void *>(ctx.get());
+                if (!exempt && !is_overload_reply)
+                {
+                    if (!budget_.write.try_reserve(frag_total))
+                    {
+                        return Status::Err(InternalErrorCode::kOverloaded,
+                                           "server write budget exhausted: " + std::to_string(id));
+                    }
+                    if (!ProcessBudget().try_reserve(frag_total))
+                    {
+                        budget_.write.release(frag_total);
+                        return Status::Err(InternalErrorCode::kOverloaded,
+                                           "process write budget exhausted: " + std::to_string(id));
+                    }
+                    ctx->reserved += frag_total;
+                }
             }
 
             while (remaining > 0)
@@ -831,7 +915,7 @@ namespace tyke
             if (!ctx->writing)
             {
                 if (!StartWrite(ctx))
-                    return Status::Err("SendToClient: StartWrite failed");
+                    return Status::Err(InternalErrorCode::kWriteFailed, "SendToClient: StartWrite failed");
             }
             return Status::Ok();
         }
@@ -981,9 +1065,18 @@ namespace tyke
                 DWORD bytes    = 0;
                 ULONG_PTR key  = 0;
                 OVERLAPPED *ov = nullptr;
-                // 改用 INFINITE 等待，彻底去掉"每 worker 每秒 10 次"的空转。
-                const BOOL ok        = GetQueuedCompletionStatus(iocp_, &bytes, &key, &ov, INFINITE);
+                // 有等待延迟唤醒的派发队列时用有限等待（让超时后能重投）；空闲时保持 INFINITE。
+                const DWORD wait_ms  = TransportHasDeferredDispatch() ? 50 : INFINITE;
+                const BOOL ok        = GetQueuedCompletionStatus(iocp_, &bytes, &key, &ov, wait_ms);
                 const auto client_id = static_cast<ClientId>(key);
+                if (!ok && ov == nullptr)
+                {
+                    // 等待超时（wait_ms 到期）：唤醒被线程池拒绝而推迟的 drain。
+                    if (GetLastError() == WAIT_TIMEOUT)
+                    {
+                        TransportWakeDeferredDispatch();
+                    }
+                }
                 if (client_id == 0)
                 {
                     // 唤醒包（Stop() 投递，key==0 && ov==nullptr）。
@@ -1109,12 +1202,18 @@ namespace tyke
                             // 全部发出：直接重置，避免下次追加时触发不必要的压缩。
                             if (ctx->pending_write_unsent == 0)
                             {
+                                ReleaseWriteBudget(ctx, ctx->reserved);
                                 ctx->ClearPending();
                                 ctx->pending_write_bytes = 0;
+                            }
+                            else
+                            {
+                                ReleaseWriteBudget(ctx, static_cast<size_t>(bytes));
                             }
                         }
                         else
                         {
+                            ReleaseWriteBudget(ctx, ctx->reserved);
                             ctx->ClearPending();
                             ctx->pending_write_bytes = 0; // 计数同步清零
                         }
@@ -1367,14 +1466,20 @@ namespace tyke
             // 失败时先交出原始消息：上层（core）可能据此回一条 kOverloaded
             // 响应，让对端知道是"过载可重试"而不是"服务端故障"。
             auto original = data;
-            if (!ctx->dispatcher->Push(std::move(data), ctx->dispatch_handler, ctx->dispatch_scheduler,
-                                       options.max_pending_per_client, options.max_pending_bytes_per_client,
-                                       batch))
+            if (!ctx->dispatcher->PushBudgeted(std::move(data), ctx->dispatch_handler,
+                                               ctx->dispatch_scheduler, options.max_pending_per_client,
+                                               options.max_pending_bytes_per_client, batch, &budget_.dispatch,
+                                               &ProcessBudget(), ctx->exempt.load(std::memory_order_acquire)))
             {
-                LOG_WARN("Per-connection queue full (limits: {} msgs / {} bytes, pending: {} bytes), "
+                LOG_WARN("Per-connection queue full/rejected (limits: {} msgs / {} bytes, pending: {} bytes), "
                          "closing client_id={}",
                          options.max_pending_per_client, options.max_pending_bytes_per_client,
                          ctx->dispatcher->PendingBytes(), client_id);
+                if (batch)
+                {
+                    // 批量帧不回调，直接失败关闭（与 Rust 一致）。
+                    return false;
+                }
                 ClientOverloadCallback overload;
                 {
                     std::lock_guard<std::mutex> lock(overload_callback_mutex_);
@@ -1382,6 +1487,7 @@ namespace tyke
                 }
                 if (overload)
                 {
+                    OverloadScope overload_scope(static_cast<const void *>(ctx.get()));
                     try
                     {
                         overload(client_id, original);
@@ -1398,6 +1504,17 @@ namespace tyke
                 return false;
             }
             return true;
+        }
+
+        /// @brief 归还 `n` 字节写预算（不超过该连接已保留的额度）；调用方持有 ctx->write_mutex。
+        void ReleaseWriteBudget(const std::shared_ptr<ClientContext> &ctx, const size_t n)
+        {
+            const size_t released = std::min(n, ctx->reserved);
+            if (released == 0)
+                return;
+            ctx->reserved -= released;
+            budget_.write.release(released);
+            ProcessBudget().release(released);
         }
 
         bool StartWrite(const std::shared_ptr<ClientContext> &ctx)
@@ -1469,6 +1586,7 @@ namespace tyke
                 std::lock_guard<std::mutex> write_lock(ctx->write_mutex);
                 ctx->closed.store(true, std::memory_order_release);
                 ctx->writing = false;
+                ReleaseWriteBudget(ctx, ctx->reserved);
                 ctx->ClearPending();
                 ctx->pending_write_bytes = 0; // 计数同步清零
                 if (ctx->pipe != INVALID_HANDLE_VALUE)
@@ -1480,7 +1598,7 @@ namespace tyke
                     ctx->pipe = INVALID_HANDLE_VALUE;
                 }
             }
-            ctx->dispatcher->DropPartial();
+            ctx->dispatcher->Close(false);
             lock.unlock();
             idle_listen_count_ = CountIdleListenInstances();
             EnsureListeningInstances();
@@ -1512,6 +1630,7 @@ namespace tyke
                 std::lock_guard<std::mutex> write_lock(ctx->write_mutex);
                 ctx->closed.store(true, std::memory_order_release);
                 ctx->writing = false;
+                ReleaseWriteBudget(ctx, ctx->reserved);
                 ctx->ClearPending();
                 ctx->pending_write_bytes = 0; // 计数同步清零
                 if (ctx->pipe != INVALID_HANDLE_VALUE)
@@ -1523,7 +1642,7 @@ namespace tyke
                     ctx->pipe = INVALID_HANDLE_VALUE;
                 }
             }
-            ctx->dispatcher->DropPartial();
+            ctx->dispatcher->Close(false);
             // 任意一条连接被关闭都会消耗掉一个监听槽位（accept 时占用），
             // 必须立刻补位，否则长时间运行的连接会逐渐耗尽 listen_backlog，
             // 之后的短连接在补位之前会撞 ERROR_PIPE_BUSY。
@@ -1692,6 +1811,7 @@ namespace tyke
         ClientConnectedCallback connected_callback_;
         mutable std::mutex options_mutex_;
         ServerOptions options_;
+        ServerBudget budget_;
         std::mutex credentials_callback_mutex_;
         ClientCredentialsCallback credentials_callback_;
         /// @brief 背压回调：队列超限时把原始消息交给上层。

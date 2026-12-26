@@ -46,6 +46,18 @@ namespace tyke
         static const std::unordered_set<std::string> &JsonKeySet();
 
     private:
+        friend class MetadataBase<ResponseMetadata>;
+
+        /** @brief 严格校验并写入响应已知字段（PROTOCOL.md §6.1）：模块/路由/原因等为字符串，
+         *         timeout 为 0..2^64-1 的非负整数，status 为 0..2^32-1 的整数；
+         *         缺失取默认值，类型不符或越界判失败。
+         * @note 先全部校验到局部变量，全部通过后再写入，失败不产生部分修改。 */
+        BoolResult ApplyKnownFields(const nlohmann::json &j);
+        /** @brief 编码前校验响应专属字符串字段（reason）为合法 UTF-8。 */
+        BoolResult ValidateEncodeExtraFields(std::string &reason) const;
+        /** @brief 清除响应专属字段（status 归零、reason 清空）。 */
+        void ResetKnownFields();
+
         StatusCode status_ = StatusCode::kNone;
         std::string reason_;
     };

@@ -121,15 +121,14 @@ namespace tyke
         /** @brief 获取超时时间(毫秒)。 */
         [[nodiscard]] uint64_t GetTimeout() const;
 
-        /** @brief 设置发布/订阅主题名。 */
-        Request &SetTopic(std::string_view topic);
-        /** @brief 获取发布/订阅主题名。 */
-        [[nodiscard]] const std::string &GetTopic() const;
-
-        /** @brief 添加自定义元数据键值对。 */
+        /** @brief 添加自定义元数据键值对（既有标量接口）。 */
         std::optional<bool> AddMetadata(std::string_view key, const JsonValue &value);
-        /** @brief 获取自定义元数据值。 */
+        /** @brief 获取自定义元数据值（既有标量接口；非标量返回 nullopt）。 */
         [[nodiscard]] std::optional<JsonValue> GetMetadata(std::string_view key) const;
+        /** @brief 添加任意 JSON 元数据值（嵌套对象/数组/null/精确整数，不字符串化）。 */
+        std::optional<bool> AddMetadataJson(std::string_view key, const nlohmann::json &value);
+        /** @brief 获取任意 JSON 元数据值（保留原始结构）。 */
+        [[nodiscard]] std::optional<nlohmann::json> GetMetadataJson(std::string_view key) const;
 
         /** @brief 同步发送请求，阻塞等待响应。 */
         [[nodiscard]] BoolResult Send(const std::string &send_uuid, Response &response,
@@ -143,38 +142,6 @@ namespace tyke
         /** @brief 异步发送请求，返回future用于等待响应。 */
         [[nodiscard]] Result<std::future<Response>>
         SendAsyncWithFuture(const std::string &send_uuid, uint32_t timeout_ms = kDefaultTransportTimeoutMs);
-
-        /** @brief 订阅主题。发送一条 kSubscribe 请求并阻塞等待服务端确认。
-         * @param server_uuid 目标服务端 UUID
-         * @param listener_uuid 订阅方自己的监听器 UUID（服务端将事件推送到此地址）
-         * @param topic 要订阅的主题
-         * @param response [out] 接收确认响应
-         * @param timeout_ms 超时（毫秒）
-         */
-        [[nodiscard]] BoolResult Subscribe(const std::string &server_uuid, const std::string &listener_uuid,
-                                           const std::string &topic, Response &response,
-                                           uint32_t timeout_ms = kDefaultTransportTimeoutMs);
-
-        /** @brief 取消订阅主题。发送一条 kUnsubscribe 请求并阻塞等待服务端确认。
-         * @param server_uuid 目标服务端 UUID
-         * @param listener_uuid 订阅方自己的监听器 UUID
-         * @param topic 要取消订阅的主题
-         */
-        [[nodiscard]] BoolResult Unsubscribe(const std::string &server_uuid, const std::string &listener_uuid,
-                                             const std::string &topic, Response &response,
-                                             uint32_t timeout_ms = kDefaultTransportTimeoutMs);
-
-        /** @brief 向主题发布内容（服务端将广播给订阅者）。发送一条 kPublish 请求（即发即弃）。
-         * @param server_uuid 目标服务端 UUID
-         * @param topic 目标主题
-         * @param content_type 内容类型
-         * @param content 内容字节
-         * @param timeout_ms 超时（毫秒）
-         */
-        [[nodiscard]] BoolResult PublishContent(const std::string &server_uuid, const std::string &topic,
-                                                const ContentType &content_type,
-                                                const std::vector<uint8_t> &content,
-                                                uint32_t timeout_ms = kDefaultTransportTimeoutMs);
 
         /** @brief 设置请求上下文。 */
         Request &SetContext(const std::shared_ptr<Context> &context);

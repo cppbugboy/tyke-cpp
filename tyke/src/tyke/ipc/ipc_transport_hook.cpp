@@ -13,6 +13,7 @@
 
 #include "tyke/common/transport_hook.h"
 
+#include "tyke/ipc/ipc_budget.h"
 #include "tyke/ipc/ipc_client.h"
 #include "tyke/ipc/ipc_server.h"
 
@@ -33,5 +34,15 @@ namespace tyke
     int64_t TransportConnectedClients()
     {
         return static_cast<int64_t>(GetGlobalIpcServer().GetConnectedClientCount());
+    }
+
+    void TransportWakeDeferredDispatch() noexcept
+    {
+        WakeDeferredDispatch();
+    }
+
+    bool TransportHasDeferredDispatch() noexcept
+    {
+        return HasDeferredDispatch();
     }
 } // namespace tyke

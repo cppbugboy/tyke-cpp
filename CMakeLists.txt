@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(tyke-cpp VERSION 1.0.0 LANGUAGES CXX)
+project(tyke-cpp VERSION 2.0.0 LANGUAGES CXX)
 
 # ---------------------------------------------------------------------------
 # 顶层构建脚本：既可独立构建（本仓库），也可被宿主工程 add_subdirectory 引入。

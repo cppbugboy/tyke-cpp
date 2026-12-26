@@ -102,6 +102,8 @@ namespace tyke
         /// @brief 是否遇到协议错误；true 时 error 给出原因。
         bool failed = false;
         std::string error;
+        /// @brief 按到达顺序列出的每条逻辑消息（批量帧的子消息逐条列出）。
+        std::vector<std::vector<uint8_t>> messages;
     };
 
     /**

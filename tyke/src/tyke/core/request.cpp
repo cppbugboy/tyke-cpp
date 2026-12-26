@@ -84,6 +84,17 @@ namespace tyke
             std::string expected_uuid_;
         };
 
+        /// @brief 编码失败时保留底层错误码（未分类则归为 EncodeFailed(18)），并附上调用点前缀。
+        Status EncodeFailure(const Status &encode_status, const std::string &prefix)
+        {
+            InternalErrorCode code = encode_status.error().code();
+            if (code == InternalErrorCode::kNone)
+            {
+                code = InternalErrorCode::kEncodeFailed;
+            }
+            return Status::Err(code, prefix + ": " + encode_status.error().message());
+        }
+
         /// @brief 构造上面接收器的 ByteRecvCallback。
         ByteRecvCallback MakeUuidMatchedCallback(Response &response, const std::string &expected_uuid)
         {
@@ -199,14 +210,14 @@ namespace tyke
         if (const Status encode_status = DataProc::EncodeRequest(*this, data_vec); !encode_status)
         {
             LOG_ERROR("Encode request failed: {}", encode_status.error());
-            return Status::Err(InternalErrorCode::kEncodeFailed, "encode request failed");
+            return EncodeFailure(encode_status, "encode request failed");
         }
 
         auto send_result = TransceiverProvider::Get()->SendAsync(send_uuid, data_vec, timeout_ms);
         if (!send_result)
         {
             LOG_ERROR("Send request failed: {}", send_result.error());
-            return Status::Err("send request failed: " + send_result.error().message());
+            return Status::Err(send_result.error().code(), "send request failed: " + send_result.error().message());
         }
 
         LOG_DEBUG("Request sent successfully, msg_uuid={}", GetMsgUuid());
@@ -241,7 +252,7 @@ namespace tyke
         if (const Status encode_status = DataProc::EncodeRequest(*this, data_vec); !encode_status)
         {
             LOG_ERROR("Encode request failed: {}", encode_status.error());
-            return Status::Err(InternalErrorCode::kEncodeFailed, "encode request failed");
+            return EncodeFailure(encode_status, "encode request failed");
         }
 
         // 请求-响应必须按 msg_uuid 精确配对，而不是"读到的第一条 Response"。
@@ -252,7 +263,7 @@ namespace tyke
         if (!send_result)
         {
             LOG_ERROR("Send request failed: {}", send_result.error());
-            return Status::Err("send request failed: " + send_result.error().message());
+            return Status::Err(send_result.error().code(), "send request failed: " + send_result.error().message());
         }
 
         LOG_DEBUG("Sync request completed, msg_uuid={}", GetMsgUuid());
@@ -293,7 +304,8 @@ namespace tyke
             LOG_ERROR("Send request failed: {}", result.error());
             // 发送失败：清理已注册的回调，避免残留条目直到超时才被回收。
             stub::DeleteFunc(metadata_.GetMsgUuid());
-            return Status::Err("send request failed: " + result.error().message());
+            // 保留 EncodeAndSend 已加好前缀且带分类码的错误，避免二次前缀与丢码。
+            return result;
         }
         return result;
     }
@@ -332,84 +344,6 @@ namespace tyke
         return Result<std::future<Response>>::Ok(std::move(future));
     }
 
-    BoolResult Request::Subscribe(const std::string &server_uuid, const std::string &listener_uuid,
-                                  const std::string &topic, Response &response, uint32_t timeout_ms)
-    {
-        LOG_DEBUG("Subscribe: server_uuid={}, listener_uuid={}, topic={}, timeout={}ms", server_uuid, listener_uuid,
-                  topic, timeout_ms);
-        metadata_.SetTimeout(timeout_ms).SetTopic(topic).SetAsyncUuid(listener_uuid);
-        protocol_header_.msg_type = MessageType::kSubscribe;
-        // 仅在未预设 UUID 时生成（与 EncodeAndSend 一致），时间戳始终刷新。
-        if (metadata_.GetMsgUuid().empty())
-        {
-            metadata_.SetMsgUuid(utils::GenerateUUID());
-        }
-        metadata_.SetTimestamp(utils::GenerateTimestamp());
-
-        std::vector<uint8_t> data_vec;
-        if (const Status encode_status = DataProc::EncodeRequest(*this, data_vec); !encode_status)
-        {
-            LOG_ERROR("Encode subscribe request failed: {}", encode_status.error());
-            return Status::Err(InternalErrorCode::kEncodeFailed, "encode subscribe request failed");
-        }
-
-        // 同样按 msg_uuid 精确配对，避免读到前序残留响应。
-        const std::string expected_uuid = metadata_.GetMsgUuid();
-        auto send_result                = TransceiverProvider::Get()->Send(
-            server_uuid, data_vec, MakeUuidMatchedCallback(response, expected_uuid), timeout_ms);
-        if (!send_result)
-        {
-            LOG_ERROR("Subscribe request failed: {}", send_result.error());
-            return Status::Err(send_result.error());
-        }
-        LOG_DEBUG("Subscribe completed, topic={}", topic);
-        return Status::Ok();
-    }
-
-    BoolResult Request::Unsubscribe(const std::string &server_uuid, const std::string &listener_uuid,
-                                    const std::string &topic, Response &response, uint32_t timeout_ms)
-    {
-        LOG_DEBUG("Unsubscribe: server_uuid={}, listener_uuid={}, topic={}, timeout={}ms", server_uuid, listener_uuid,
-                  topic, timeout_ms);
-        metadata_.SetTimeout(timeout_ms).SetTopic(topic).SetAsyncUuid(listener_uuid);
-        protocol_header_.msg_type = MessageType::kUnsubscribe;
-        // 仅在未预设 UUID 时生成（与 EncodeAndSend 一致），时间戳始终刷新。
-        if (metadata_.GetMsgUuid().empty())
-        {
-            metadata_.SetMsgUuid(utils::GenerateUUID());
-        }
-        metadata_.SetTimestamp(utils::GenerateTimestamp());
-
-        std::vector<uint8_t> data_vec;
-        if (const Status encode_status = DataProc::EncodeRequest(*this, data_vec); !encode_status)
-        {
-            LOG_ERROR("Encode unsubscribe request failed: {}", encode_status.error());
-            return Status::Err(InternalErrorCode::kEncodeFailed, "encode unsubscribe request failed");
-        }
-
-        // 同样按 msg_uuid 精确配对，避免读到前序残留响应。
-        const std::string expected_uuid = metadata_.GetMsgUuid();
-        auto send_result                = TransceiverProvider::Get()->Send(
-            server_uuid, data_vec, MakeUuidMatchedCallback(response, expected_uuid), timeout_ms);
-        if (!send_result)
-        {
-            LOG_ERROR("Unsubscribe request failed: {}", send_result.error());
-            return Status::Err(send_result.error());
-        }
-        LOG_DEBUG("Unsubscribe completed, topic={}", topic);
-        return Status::Ok();
-    }
-
-    BoolResult Request::PublishContent(const std::string &server_uuid, const std::string &topic,
-                                       const ContentType &content_type, const std::vector<uint8_t> &content,
-                                       uint32_t timeout_ms)
-    {
-        LOG_DEBUG("PublishContent: server_uuid={}, topic={}, content_size={}", server_uuid, topic, content.size());
-        SetTopic(topic);
-        SetContent(content_type, content);
-        return EncodeAndSend(server_uuid, MessageType::kPublish, timeout_ms);
-    }
-
     Request &Request::SetContext(const std::shared_ptr<Context> &context)
     {
         context_ = context;
@@ -429,6 +363,16 @@ namespace tyke
     std::optional<JsonValue> Request::GetMetadata(const std::string_view key) const
     {
         return metadata_.GetMetadata(key);
+    }
+
+    std::optional<bool> Request::AddMetadataJson(const std::string_view key, const nlohmann::json &value)
+    {
+        return metadata_.AddMetadataJson(key, value);
+    }
+
+    std::optional<nlohmann::json> Request::GetMetadataJson(const std::string_view key) const
+    {
+        return metadata_.GetMetadataJson(key);
     }
 
     /** @brief 设置消息 UUID（与 Response::SetMsgUuid 对称）。传空串等于清除。 */
@@ -465,14 +409,4 @@ namespace tyke
         return metadata_.GetTimeout();
     }
 
-    Request &Request::SetTopic(const std::string_view topic)
-    {
-        metadata_.SetTopic(topic);
-        return *this;
-    }
-
-    const std::string &Request::GetTopic() const
-    {
-        return metadata_.GetTopic();
-    }
 } // namespace tyke

@@ -31,6 +31,15 @@
 #ifndef TYKE_VERSION_PATCH
     #define TYKE_VERSION_PATCH 0
 #endif
+// TYKE_VERSION_STRING 由三个数字宏拼出：走 pkg-config 的调用方拿到的
+// Cflags 无法可靠携带带引号的字符串宏，但可以携带数字宏。
+#ifndef TYKE_VERSION_STRING
+    #define TYKE_VERSION_STR_(x) #x
+    #define TYKE_VERSION_STR(x) TYKE_VERSION_STR_(x)
+    #define TYKE_VERSION_STRING                                                                  \
+        TYKE_VERSION_STR(TYKE_VERSION_MAJOR) "." TYKE_VERSION_STR(TYKE_VERSION_MINOR) "."         \
+            TYKE_VERSION_STR(TYKE_VERSION_PATCH)
+#endif
 
 namespace tyke
 {

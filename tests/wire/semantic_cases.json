@@ -1,0 +1,657 @@
+{
+  "_doc": [
+    "tyke 三方（C++/Go/Rust）元数据保真语义对拍用例（PROTOCOL.md §6.1–§6.3）。",
+    "与 cases.json 的字节级解码对拍不同：每条用例经 Request/Response 业务对象解码后再编码，源帧与目标帧按 §6.3 逐字段语义比较（不做整包哈希）。",
+    "kind=roundtrip：各实现必须 outcome=ok、consumed=整帧长度，再编码目标帧与源帧语义相等；pair 指定的两个实现互为收发方（sender 的 reencoded_hex 交 receiver 解码再编码，双向都要与源帧语义相等）。",
+    "kind=reject：各实现必须 outcome=invalid、consumed=0，discard 等于整帧字节数（bad_magic 按协议只丢 28B 头部）。",
+    "expect 为对三方结论的断言；absent_keys 断言重新编码后的元数据里不得出现这些保留键（请求方向 status/reason）。",
+    "由 tests/wire_driver.py --semantic --strict 消费；arch_guard.py 校验 requirement 与 pair 覆盖。"
+  ],
+  "cases": [
+    {
+      "name": "req_nested_arrays_null_empty",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "roundtrip",
+      "hex": "54594b45010000000100000000000000000000007b000000050000007b226d6f64756c65223a2264656d6f222c22726f757465223a222f612f62222c22782d6f626a223a7b2261223a5b312c6e756c6c2c22222c5b5d2c7b7d2c747275655d2c2262223a7b2263223a66616c73657d7d2c22782d656d707479223a5b5d2c22782d6e756c6c223a6e756c6c2c22782d737472223a22227d68656c6c6f",
+      "expect": {
+        "outcome": "ok",
+        "msg_type": 1,
+        "consumed": 156,
+        "discard": 0
+      },
+      "pair": [
+        "cpp",
+        "go"
+      ],
+      "note": "未知键嵌套对象/数组/空数组/空对象/显式 null/空串；含中文键名外的全部基础类型"
+    },
+    {
+      "name": "req_unicode_escapes",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "roundtrip",
+      "hex": "54594b450100000001000000000000000000000096000000040000007b226d6f64756c65223a226d222c22726f757465223a222f72222c22782d657363223a225c225c5c5c2f5c625c665c6e5c725c745c7530303030222c22782d636e223a225c75346532645c7536353837222c22782d656d6f6a69223a225c75643833645c7564653030222c22782d726177223a22f09f9880f09f9a80222c22e994aef09f9880223a7b22e580bc223a22e4b8ad227d7d626f6479",
+      "expect": {
+        "outcome": "ok",
+        "msg_type": 1,
+        "consumed": 182,
+        "discard": 0
+      },
+      "pair": [
+        "cpp",
+        "rust"
+      ],
+      "note": "常见转义、\\uXXXX、代理对解码为码点、原始 UTF-8 emoji、Unicode 键名"
+    },
+    {
+      "name": "req_big_ints_and_floats",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "roundtrip",
+      "hex": "54594b45010000000100000000000000000000009e000000000000007b2274696d656f7574223a31383434363734343037333730393535313631352c22626967223a393030373139393235343734303939332c226d6178223a31383434363734343037333730393535313631352c226d696e223a2d393232333337323033363835343737353830382c226e6567223a2d393030373139393235343734303939332c2266223a312e352c2267223a2d302e302c2265223a3165327d",
+      "expect": {
+        "outcome": "ok",
+        "msg_type": 1,
+        "consumed": 186,
+        "discard": 0
+      },
+      "pair": [
+        "go",
+        "rust"
+      ],
+      "note": "超过 53 位但契约范围内的精确整数与 binary64 浮点（-0.0/科学计数法按数值相等）"
+    },
+    {
+      "name": "req_timeout_negative_zero",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "roundtrip",
+      "hex": "54594b45010000000100000000000000000000001b000000000000007b226d6f64756c65223a226d222c2274696d656f7574223a2d307d",
+      "expect": {
+        "outcome": "ok",
+        "msg_type": 1,
+        "consumed": 55,
+        "discard": 0
+      },
+      "pair": [
+        "cpp",
+        "rust"
+      ],
+      "note": "JSON 整数字面量 -0 的数值为 0：timeout 按 0 接受并再编码为 0"
+    },
+    {
+      "name": "req_all_known_and_binary_content",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "roundtrip",
+      "hex": "54594b4502000000010000000000000000000000b1000000030000007b226d6f64756c65223a2264656d6f222c22726f757465223a222f6563686f222c226d73675f75756964223a22752d31222c226173796e635f75756964223a22612d31222c22636f6e74656e745f74797065223a2262696e617279222c2274696d657374616d70223a22323032362d31322d32345430303a30303a30305a222c2274696d656f7574223a353030302c22782d746167223a2274222c22782d6e6573746564223a7b226b223a5b5b5d5d7d7dff00fe",
+      "expect": {
+        "outcome": "ok",
+        "msg_type": 2,
+        "consumed": 208,
+        "discard": 0
+      },
+      "pair": [
+        "cpp",
+        "go"
+      ],
+      "note": "请求方向 7 个已知字段 + 自定义 header 保真 + 嵌套未知键；content 为任意二进制（含非法 UTF-8）"
+    },
+    {
+      "name": "req_async_callback_empty_meta",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "roundtrip",
+      "hex": "54594b450300000001000000000000000000000002000000000000007b7d",
+      "expect": {
+        "outcome": "ok",
+        "msg_type": 3,
+        "consumed": 30,
+        "discard": 0
+      },
+      "pair": [
+        "go",
+        "rust"
+      ],
+      "note": "空对象元数据 + 空内容：缺失已知字段按默认值比较"
+    },
+    {
+      "name": "req_async_future_unknown_object",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "roundtrip",
+      "hex": "54594b450400000001000000000000000000000020000000010000007b2278223a7b2261223a5b312c322c335d7d2c226d6f64756c65223a226d227d7a",
+      "expect": {
+        "outcome": "ok",
+        "msg_type": 4,
+        "consumed": 61,
+        "discard": 0
+      },
+      "pair": [
+        "cpp",
+        "rust"
+      ]
+    },
+    {
+      "name": "req_status_reason_not_forwarded",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "roundtrip",
+      "hex": "54594b450100000001000000000000000000000032000000000000007b226d6f64756c65223a226d222c22737461747573223a312c22726561736f6e223a2269676e6f726564222c2278223a327d",
+      "expect": {
+        "outcome": "ok",
+        "msg_type": 1,
+        "consumed": 78,
+        "discard": 0
+      },
+      "pair": [
+        "cpp",
+        "go"
+      ],
+      "absent_keys": [
+        "status",
+        "reason"
+      ],
+      "note": "请求元数据中出现的 status/reason 不进入 headers，再编码时不写出"
+    },
+    {
+      "name": "req_null_vs_missing",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "roundtrip",
+      "hex": "54594b450100000001000000000000000000000025000000000000007b2278223a6e756c6c2c22656d707479223a5b5d2c226f626a223a7b7d2c2273223a22227d",
+      "expect": {
+        "outcome": "ok",
+        "msg_type": 1,
+        "consumed": 65,
+        "discard": 0
+      },
+      "pair": [
+        "cpp",
+        "rust"
+      ],
+      "note": "显式 null 与键缺失区分；空数组/空对象/空串结构化保留"
+    },
+    {
+      "name": "req_duplicate_keys_last_wins",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "roundtrip",
+      "hex": "54594b450100000001000000000000000000000034000000000000007b226f223a7b2261223a312c2261223a327d2c226d6f64756c65223a226669727374222c226d6f64756c65223a226c617374227d",
+      "expect": {
+        "outcome": "ok",
+        "msg_type": 1,
+        "consumed": 80,
+        "discard": 0
+      },
+      "pair": [
+        "cpp",
+        "go"
+      ],
+      "note": "重复键后者覆盖前者（含嵌套对象）"
+    },
+    {
+      "name": "req_html_and_line_separators",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "roundtrip",
+      "hex": "54594b450100000001000000000000000000000028000000000000007b226d6f64756c65223a223c613e2662222c2278223a223c3e265c75323032385c7532303239227d",
+      "expect": {
+        "outcome": "ok",
+        "msg_type": 1,
+        "consumed": 68,
+        "discard": 0
+      },
+      "pair": [
+        "go",
+        "rust"
+      ],
+      "note": "Go 会做 HTML 转义，语义按码点比较仍相等"
+    },
+    {
+      "name": "resp_all_known",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "roundtrip",
+      "hex": "54594b4505000000010000000000000000000000de000000020000007b226d6f64756c65223a2264656d6f222c22726f757465223a222f6563686f222c226d73675f75756964223a22752d31222c226173796e635f75756964223a22612d31222c22636f6e74656e745f74797065223a2274657874222c2274696d657374616d70223a22323032362d31322d32345430303a30303a30305a222c2274696d656f7574223a313530302c22737461747573223a343239343936373239352c22726561736f6e223a22e68890e58a9ff09f9880222c22746f706963223a2274222c22782d6e756c6c223a6e756c6c2c22782d656d707479223a5b5d7d6f6b",
+      "expect": {
+        "outcome": "ok",
+        "msg_type": 5,
+        "consumed": 252,
+        "discard": 0
+      },
+      "pair": [
+        "cpp",
+        "go"
+      ],
+      "note": "响应方向 10 个已知字段（status 取 2^32-1 上界、Unicode reason）+ 未知键"
+    },
+    {
+      "name": "resp_async_callback",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "roundtrip",
+      "hex": "54594b45060000000100000000000000000000002e000000000000007b22737461747573223a302c22726561736f6e223a22222c22726f757465223a222f72222c2278223a747275657d",
+      "expect": {
+        "outcome": "ok",
+        "msg_type": 6,
+        "consumed": 74,
+        "discard": 0
+      },
+      "pair": [
+        "cpp",
+        "rust"
+      ]
+    },
+    {
+      "name": "resp_async_future",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "roundtrip",
+      "hex": "54594b450700000001000000000000000000000049000000000000007b22737461747573223a3230302c22726561736f6e223a226f6b222c22782d6e6573746564223a7b2261223a5b6e756c6c2c312e302c393030373139393235343734303939335d7d7d",
+      "expect": {
+        "outcome": "ok",
+        "msg_type": 7,
+        "consumed": 101,
+        "discard": 0
+      },
+      "pair": [
+        "go",
+        "rust"
+      ]
+    },
+    {
+      "name": "resp_async_future_callback",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "roundtrip",
+      "hex": "54594b45080000000100000000000000000000001d000000000000007b22737461747573223a3130302c2278223a225c75303030305c74227d",
+      "expect": {
+        "outcome": "ok",
+        "msg_type": 8,
+        "consumed": 57,
+        "discard": 0
+      },
+      "pair": [
+        "cpp",
+        "go"
+      ]
+    },
+    {
+      "name": "resp_empty_meta",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "roundtrip",
+      "hex": "54594b450500000001000000000000000000000002000000010000007b7d78",
+      "expect": {
+        "outcome": "ok",
+        "msg_type": 5,
+        "consumed": 31,
+        "discard": 0
+      },
+      "pair": [
+        "cpp",
+        "rust"
+      ]
+    },
+    {
+      "name": "req_minimal_unknown_only",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "roundtrip",
+      "hex": "54594b450100000001000000000000000000000007000000000000007b2261223a317d",
+      "expect": {
+        "outcome": "ok",
+        "msg_type": 1,
+        "consumed": 35,
+        "discard": 0
+      },
+      "pair": [
+        "cpp",
+        "go"
+      ]
+    },
+    {
+      "name": "req_empty_key_and_nested",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "roundtrip",
+      "hex": "54594b45010000000100000000000000000000001b000000000000007b22223a312c226b223a7b22223a5b747275652c6e756c6c5d7d7d",
+      "expect": {
+        "outcome": "ok",
+        "msg_type": 1,
+        "consumed": 55,
+        "discard": 0
+      },
+      "pair": [
+        "cpp",
+        "rust"
+      ],
+      "note": "空字符串键与嵌套空键"
+    },
+    {
+      "name": "req_float_bounds",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "roundtrip",
+      "hex": "54594b45010000000100000000000000000000005e000000000000007b22782d6d6178223a312e37393736393331333438363233313537652b3330382c22782d6d696e223a35652d3332342c22782d736d616c6c223a31652d3430302c22782d696e74223a3130302c22782d6e65677a65726f223a2d302e307d",
+      "expect": {
+        "outcome": "ok",
+        "msg_type": 1,
+        "consumed": 122,
+        "discard": 0
+      },
+      "pair": [
+        "cpp",
+        "go"
+      ],
+      "note": "binary64 极值、下溢为 0、整数形式浮点；按数值语义比较"
+    },
+    {
+      "name": "meta_lone_surrogate_value",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "reject",
+      "hex": "54594b45010000000100000000000000000000000e000000000000007b2278223a225c7564383030227d",
+      "expect": {
+        "outcome": "invalid",
+        "msg_type": 1,
+        "consumed": 0,
+        "discard": 42
+      }
+    },
+    {
+      "name": "meta_lone_surrogate_key",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "reject",
+      "hex": "54594b45010000000100000000000000000000000c000000000000007b225c7564383030223a317d",
+      "expect": {
+        "outcome": "invalid",
+        "msg_type": 1,
+        "consumed": 0,
+        "discard": 40
+      }
+    },
+    {
+      "name": "meta_low_surrogate_known",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "reject",
+      "hex": "54594b450100000001000000000000000000000013000000000000007b226d6f64756c65223a225c7564633030227d",
+      "expect": {
+        "outcome": "invalid",
+        "msg_type": 1,
+        "consumed": 0,
+        "discard": 47
+      }
+    },
+    {
+      "name": "meta_truncated_surrogate",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "reject",
+      "hex": "54594b45010000000100000000000000000000000e000000000000007b2278223a225c7564383364227d",
+      "expect": {
+        "outcome": "invalid",
+        "msg_type": 1,
+        "consumed": 0,
+        "discard": 42
+      }
+    },
+    {
+      "name": "meta_int_overflow",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "reject",
+      "hex": "54594b45010000000100000000000000000000001a000000000000007b2278223a31383434363734343037333730393535313631367d",
+      "expect": {
+        "outcome": "invalid",
+        "msg_type": 1,
+        "consumed": 0,
+        "discard": 54
+      }
+    },
+    {
+      "name": "meta_int_negative_overflow",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "reject",
+      "hex": "54594b45010000000100000000000000000000001a000000000000007b2278223a2d393232333337323033363835343737353830397d",
+      "expect": {
+        "outcome": "invalid",
+        "msg_type": 1,
+        "consumed": 0,
+        "discard": 54
+      }
+    },
+    {
+      "name": "meta_float_overflow",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "reject",
+      "hex": "54594b45010000000100000000000000000000000b000000000000007b2278223a31653430307d",
+      "expect": {
+        "outcome": "invalid",
+        "msg_type": 1,
+        "consumed": 0,
+        "discard": 39
+      }
+    },
+    {
+      "name": "meta_bom",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "reject",
+      "hex": "54594b45010000000100000000000000000000000a00000000000000efbbbf7b2261223a317d",
+      "expect": {
+        "outcome": "invalid",
+        "msg_type": 1,
+        "consumed": 0,
+        "discard": 38
+      }
+    },
+    {
+      "name": "meta_trailing_garbage",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "reject",
+      "hex": "54594b450100000001000000000000000000000009000000000000007b2261223a317d2078",
+      "expect": {
+        "outcome": "invalid",
+        "msg_type": 1,
+        "consumed": 0,
+        "discard": 37
+      }
+    },
+    {
+      "name": "meta_invalid_utf8",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "reject",
+      "hex": "54594b45010000000100000000000000000000000a000000000000007b2278223a22fffe227d",
+      "expect": {
+        "outcome": "invalid",
+        "msg_type": 1,
+        "consumed": 0,
+        "discard": 38
+      }
+    },
+    {
+      "name": "meta_not_object",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "reject",
+      "hex": "54594b450100000001000000000000000000000005000000000000005b312c325d",
+      "expect": {
+        "outcome": "invalid",
+        "msg_type": 1,
+        "consumed": 0,
+        "discard": 33
+      }
+    },
+    {
+      "name": "meta_control_char",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "reject",
+      "hex": "54594b45010000000100000000000000000000000b000000000000007b2278223a22610162227d",
+      "expect": {
+        "outcome": "invalid",
+        "msg_type": 1,
+        "consumed": 0,
+        "discard": 39
+      }
+    },
+    {
+      "name": "meta_nan_literal",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "reject",
+      "hex": "54594b450100000001000000000000000000000009000000000000007b2278223a4e614e7d",
+      "expect": {
+        "outcome": "invalid",
+        "msg_type": 1,
+        "consumed": 0,
+        "discard": 37
+      }
+    },
+    {
+      "name": "known_module_number",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "reject",
+      "hex": "54594b45010000000100000000000000000000000e000000000000007b226d6f64756c65223a3132337d",
+      "expect": {
+        "outcome": "invalid",
+        "msg_type": 1,
+        "consumed": 0,
+        "discard": 42
+      }
+    },
+    {
+      "name": "known_route_null",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "reject",
+      "hex": "54594b45010000000100000000000000000000000e000000000000007b22726f757465223a6e756c6c7d",
+      "expect": {
+        "outcome": "invalid",
+        "msg_type": 1,
+        "consumed": 0,
+        "discard": 42
+      }
+    },
+    {
+      "name": "known_reason_int",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "reject",
+      "hex": "54594b45050000000100000000000000000000000e000000000000007b22726561736f6e223a3132337d",
+      "expect": {
+        "outcome": "invalid",
+        "msg_type": 5,
+        "consumed": 0,
+        "discard": 42
+      }
+    },
+    {
+      "name": "known_timeout_neg",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "reject",
+      "hex": "54594b45010000000100000000000000000000000e000000000000007b2274696d656f7574223a2d317d",
+      "expect": {
+        "outcome": "invalid",
+        "msg_type": 1,
+        "consumed": 0,
+        "discard": 42
+      }
+    },
+    {
+      "name": "known_timeout_float",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "reject",
+      "hex": "54594b45010000000100000000000000000000000f000000000000007b2274696d656f7574223a312e307d",
+      "expect": {
+        "outcome": "invalid",
+        "msg_type": 1,
+        "consumed": 0,
+        "discard": 43
+      }
+    },
+    {
+      "name": "known_timeout_null",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "reject",
+      "hex": "54594b450100000001000000000000000000000010000000000000007b2274696d656f7574223a6e756c6c7d",
+      "expect": {
+        "outcome": "invalid",
+        "msg_type": 1,
+        "consumed": 0,
+        "discard": 44
+      }
+    },
+    {
+      "name": "known_timeout_overflow",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "reject",
+      "hex": "54594b450100000001000000000000000000000020000000000000007b2274696d656f7574223a31383434363734343037333730393535313631367d",
+      "expect": {
+        "outcome": "invalid",
+        "msg_type": 1,
+        "consumed": 0,
+        "discard": 60
+      }
+    },
+    {
+      "name": "known_timeout_negative_overflow",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "reject",
+      "hex": "54594b450100000001000000000000000000000020000000000000007b2274696d656f7574223a2d393232333337323033363835343737353830397d",
+      "expect": {
+        "outcome": "invalid",
+        "msg_type": 1,
+        "consumed": 0,
+        "discard": 60
+      }
+    },
+    {
+      "name": "known_status_neg",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "reject",
+      "hex": "54594b45050000000100000000000000000000000d000000000000007b22737461747573223a2d317d",
+      "expect": {
+        "outcome": "invalid",
+        "msg_type": 5,
+        "consumed": 0,
+        "discard": 41
+      }
+    },
+    {
+      "name": "known_status_float",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "reject",
+      "hex": "54594b45050000000100000000000000000000000e000000000000007b22737461747573223a312e307d",
+      "expect": {
+        "outcome": "invalid",
+        "msg_type": 5,
+        "consumed": 0,
+        "discard": 42
+      }
+    },
+    {
+      "name": "known_status_overflow",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "reject",
+      "hex": "54594b450500000001000000000000000000000015000000000000007b22737461747573223a343239343936373239367d",
+      "expect": {
+        "outcome": "invalid",
+        "msg_type": 5,
+        "consumed": 0,
+        "discard": 49
+      }
+    },
+    {
+      "name": "known_status_string",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "reject",
+      "hex": "54594b45050000000100000000000000000000000e000000000000007b22737461747573223a2230227d",
+      "expect": {
+        "outcome": "invalid",
+        "msg_type": 5,
+        "consumed": 0,
+        "discard": 42
+      }
+    },
+    {
+      "name": "bad_version_0",
+      "requirement": "TYKE-PROTO-VER-001",
+      "kind": "reject",
+      "hex": "54594b450100000000000000000000000000000007000000000000007b2261223a317d",
+      "expect": {
+        "outcome": "invalid",
+        "msg_type": 1,
+        "consumed": 0,
+        "discard": 35
+      }
+    },
+    {
+      "name": "bad_magic",
+      "requirement": "TYKE-PROTO-HDR-002",
+      "kind": "reject",
+      "hex": "424144210100000001000000000000000000000007000000000000007b2261223a317d",
+      "expect": {
+        "outcome": "invalid",
+        "msg_type": 1,
+        "consumed": 0,
+        "discard": 28
+      }
+    }
+  ]
+}

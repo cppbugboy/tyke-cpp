@@ -66,4 +66,20 @@ namespace tyke
      * 引用 `IpcServer` 类型。没有传输实现时返回 0（不抛、不阻塞）。
      */
     TYKE_API int64_t TransportConnectedClients();
+
+    /**
+     * @brief 尝试重新投递一条因线程池拒绝而被推迟的派发排空任务（不抛、不阻塞）。
+     *
+     * 供线程池在每完成一个任务后调用（单次 O(1) 尝试），避免把 worker 变成
+     * 调度循环，也不需要轮询线程。
+     */
+    TYKE_API void TransportWakeDeferredDispatch() noexcept;
+
+    /**
+     * @brief 是否仍有被推迟的派发排空任务待唤醒。
+     *
+     * 供 Windows IOCP worker 决定使用有限等待（超时后调用上面的唤醒函数），
+     * 避免空闲时忙等。
+     */
+    [[nodiscard]] TYKE_API bool TransportHasDeferredDispatch() noexcept;
 } // namespace tyke

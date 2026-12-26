@@ -78,7 +78,13 @@ namespace tyke::frame
          *
          * @return std::vector<uint8_t> 完整的帧数据
          */
+        /// 载荷超过 kMaxFramePayloadLen 时返回空向量（避免 total_len 截断）；
+        /// 需要明确错误时使用 BuildFrameChecked。
         static std::vector<uint8_t> BuildFrame(uint8_t type, const std::vector<uint8_t> &payload);
+
+        /// @brief 构建帧并校验载荷上限（≤ kMaxFramePayloadLen）。
+        static BoolResult BuildFrameChecked(uint8_t type, const std::vector<uint8_t> &payload,
+                                            std::vector<uint8_t> &frame);
 
         /**
          * @brief 从缓冲区按游标提取一帧，不搬移数据

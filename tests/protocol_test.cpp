@@ -8,7 +8,7 @@
  * 覆盖：
  *   - ProtocolHeader 的字节布局（28B、字段偏移、pack(1)）
  *   - 魔数、协议版本、状态码编号
- *   - 消息类型编号（发布/订阅扩展必须是 9-12）
+ *   - 消息类型编号（0-8）
  *   - 帧层常量（帧头 5B、分片 64KB、上限 1MB、批量 1024）
  *   - 服务名/超时/容量等 IPC 常量
  */
@@ -165,11 +165,6 @@ TEST_CASE("protocol: message type numbering is stable", "[protocol][msgtype]")
     CHECK(static_cast<uint32_t>(MessageType::kResponseAsyncFunc) == 7);
     CHECK(static_cast<uint32_t>(MessageType::kResponseAsyncFuture) == 8);
 
-    // 发布/订阅扩展必须是 9-12（Go 侧 common.MessageType 同值）。
-    CHECK(static_cast<uint32_t>(MessageType::kSubscribe) == 9);
-    CHECK(static_cast<uint32_t>(MessageType::kUnsubscribe) == 10);
-    CHECK(static_cast<uint32_t>(MessageType::kPublish) == 11);
-    CHECK(static_cast<uint32_t>(MessageType::kEvent) == 12);
 }
 
 TEST_CASE("protocol: content type names are stable strings", "[protocol][content]")
@@ -434,7 +429,7 @@ TEST_CASE("protocol: every status code has at least one producer in src",
     using tyke::StatusCode;
     const std::vector<std::pair<StatusCode, const char *>> required = {
         {StatusCode::kSuccess, "data_handler / response"},
-        {StatusCode::kFailure, "pubsub 参数错误兜底"},
+        {StatusCode::kFailure, "业务处理失败兜底"},
         {StatusCode::kTimeout, "请求超时"},
         {StatusCode::kContentError, "内容类型非法"},
         {StatusCode::kRouteError, "路由未找到"},

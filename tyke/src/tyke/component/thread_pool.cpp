@@ -17,6 +17,7 @@
 #include "tyke/component/thread_pool.h"
 
 #include "tyke/common/log_def.h"
+#include "tyke/common/transport_hook.h"
 
 #include <algorithm>
 
@@ -352,6 +353,8 @@ namespace tyke
 
         active_tasks_.fetch_sub(1, std::memory_order_relaxed);
         RecordTaskCompleted(wrapper);
+        // 每完成一个任务做一次 O(1) 的延迟排空唤醒尝试（不抛、不阻塞）。
+        TransportWakeDeferredDispatch();
     }
 
     /**

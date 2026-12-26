@@ -179,6 +179,12 @@ TEST_CASE("perf: long connection throughput", "[perf][ipc][long]")
     constexpr size_t kPayloadSize = 256;
 
     IpcServer server;
+    // 本用例测吞吐而非背压：5000 条会超过默认每连接待派发队列上限 4096 条；
+    // 主机负载高、派发线程暂时调度不进来时，服务端会按背压契约关闭连接，
+    // 导致 received 停在 4096 附近而误报。放宽该用例的队列条数上限。
+    ServerOptions options;
+    options.max_pending_per_client = 65536;
+    server.SetOptions(options);
     std::atomic<int> received{0};
     const auto name = StartCountingServer(server, received);
 

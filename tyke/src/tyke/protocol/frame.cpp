@@ -66,12 +66,29 @@ namespace tyke::frame
     std::vector<uint8_t> FrameParser::BuildFrame(const uint8_t type, const std::vector<uint8_t> &payload)
     {
         std::vector<uint8_t> frame;
+        if (!BuildFrameChecked(type, payload, frame))
+        {
+            return {};
+        }
+        return frame;
+    }
+
+    BoolResult FrameParser::BuildFrameChecked(const uint8_t type, const std::vector<uint8_t> &payload,
+                                              std::vector<uint8_t> &frame)
+    {
+        frame.clear();
+        if (payload.size() > static_cast<size_t>(kMaxFramePayloadLen))
+        {
+            return Status::Err(InternalErrorCode::kMessageTooLarge,
+                               "frame payload size " + std::to_string(payload.size()) + " exceeds limit " +
+                                   std::to_string(kMaxFramePayloadLen));
+        }
         frame.reserve(kFrameHeaderSize + payload.size());
         const uint32_t total_len = 1 + static_cast<uint32_t>(payload.size());
         EncodeLe32Impl(total_len, frame);
         frame.push_back(type);
         frame.insert(frame.end(), payload.begin(), payload.end());
-        return frame;
+        return Status::Ok();
     }
 
     /**
@@ -97,13 +114,14 @@ namespace tyke::frame
             cursor += std::min(size_t(4), buffer.size() - cursor);
             return Status::Err("invalid frame header: total_len out of range");
         }
-        if (buffer.size() - cursor < 4 + total_len)
+        const size_t frame_size = size_t(4) + static_cast<size_t>(total_len);
+        if (buffer.size() - cursor < frame_size)
             return Status::Err("buffer incomplete");
 
         type = buffer[cursor + 4];
         payload.assign(buffer.begin() + static_cast<std::ptrdiff_t>(cursor + 5),
-                       buffer.begin() + static_cast<std::ptrdiff_t>(cursor + 4 + total_len));
-        cursor += 4 + total_len;
+                       buffer.begin() + static_cast<std::ptrdiff_t>(cursor + frame_size));
+        cursor += frame_size;
         return Status::Ok();
     }
 

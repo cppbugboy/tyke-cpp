@@ -186,11 +186,7 @@ namespace tyke
     /**
      * @brief 消息类型枚举，区分同步/异步请求与响应的通信模式。
      *
-     * 值 0-8 为既有基础类型；9-12 为发布/订阅扩展：
-     * - kSubscribe：客户端订阅主题
-     * - kUnsubscribe：客户端取消订阅
-     * - kPublish：客户端向服务端发布事件（服务端转发给订阅者）
-     * - kEvent：服务端将事件推送给订阅者
+     * 值 0-8 为协议定义的消息类型；其他数值不属于现役能力。
      */
     enum class MessageType : uint32_t
     {
@@ -203,10 +199,6 @@ namespace tyke
         kResponseAsync       = 6,  ///< 异步响应（回调模式）
         kResponseAsyncFunc   = 7,  ///< 异步响应（函数模式）
         kResponseAsyncFuture = 8,  ///< 异步响应（Future模式）
-        kSubscribe           = 9,  ///< 发布/订阅：客户端订阅主题
-        kUnsubscribe         = 10, ///< 发布/订阅：客户端取消订阅
-        kPublish             = 11, ///< 发布/订阅：客户端发布事件（服务端转发给订阅者）
-        kEvent               = 12, ///< 发布/订阅：服务端将事件推送给订阅者
     };
 
     /**

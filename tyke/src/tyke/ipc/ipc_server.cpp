@@ -47,13 +47,17 @@ namespace tyke
 
         // 协议层帧消费者：传输后端只搬字节，帧/分片/批量全部由它处理。
         // 每次 Start 重建，避免上一轮残留的分片状态串到下一条连接。
-        frame_consumer_ = std::make_unique<protocol::ServerFrameConsumer>();
+        // 注意：先建在局部，等 impl_->Start 成功后再发布到成员；若 Start 失败
+        // （典型是同一实例重复 Start 返回 AlreadyStarted），旧消费者必须保持
+        // 存活——运行中的服务端仍持有它的指针（新连接会调用 NewConnection）。
+        auto new_consumer = std::make_unique<protocol::ServerFrameConsumer>();
 
-        if (auto result = impl_->Start(server_name, std::move(callback), frame_consumer_.get()); !result)
+        if (auto result = impl_->Start(server_name, std::move(callback), new_consumer.get()); !result)
         {
             LOG_ERROR("IpcServer start failed: {}", result.error());
-            return Status::Err("server start failed: " + result.error().message());
+            return Status::Err(result.error().code(), "server start failed: " + result.error().message());
         }
+        frame_consumer_ = std::move(new_consumer);
         LOG_INFO("IpcServer started successfully");
         return Status::Ok();
     }
@@ -142,6 +146,18 @@ namespace tyke
         impl_->SetOverloadCallback(std::move(callback));
     }
 
+    /** @brief 设置某条连接是否豁免跨连接预算。 */
+    bool IpcServer::SetConnectionExempt(const ClientId id, const bool exempt)
+    {
+        return impl_ ? impl_->SetConnectionExempt(id, exempt) : false;
+    }
+
+    /** @brief 读取本服务端实例的跨连接预算快照。 */
+    ServerBudgetSnapshot IpcServer::GetBudgetSnapshot() const
+    {
+        return impl_ ? impl_->GetBudgetSnapshot() : ServerBudgetSnapshot{};
+    }
+
     /**
      * @brief 向指定客户端发送数据。
      *
@@ -155,7 +171,7 @@ namespace tyke
         if (auto result = impl_->SendToClient(id, data); !result)
         {
             LOG_ERROR("SendToClient failed: client_id={}, error={}", id, result.error());
-            return Status::Err("send to client failed: " + result.error().message());
+            return Status::Err(result.error().code(), "send to client failed: " + result.error().message());
         }
         return Status::Ok();
     }

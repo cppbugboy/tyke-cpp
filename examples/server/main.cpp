@@ -1,6 +1,6 @@
 /**
  * @file main.cpp
- * @brief 完整功能服务端示例：Framework + 路由 + 过滤器 + 发布/订阅 + 主动推送。
+ * @brief 完整功能服务端示例：Framework + 路由 + 过滤器 + 连接回调与主动发送。
  *
  * ============================================================================
  * 这个示例想说明什么
@@ -204,16 +204,6 @@ namespace
         response.SetResult(StatusCode::kNotSupported, "beta feature is not enabled in this build");
     }
 
-    /// 订阅确认。
-    ///
-    /// 订阅表由框架维护（`kSubscribe` 由 data_handler 直接处理），业务侧通常
-    /// 只需要在**自定义路由**上做额外记录；这里演示"订阅时打印出订阅者"。
-    void HandleSubscribe(const Request &request, Response &response)
-    {
-        std::printf("[pubsub] subscriber=%s topic=%s\n", request.GetAsyncUuid().c_str(), request.GetTopic().c_str());
-        response.SetResult(StatusCode::kSuccess, "ok");
-    }
-
     // ========================================================================
     // 3. 路由注册
     // ========================================================================
@@ -238,12 +228,6 @@ namespace
         demo->AddRouteHandler("/validate", HandleValidate);
         demo->AddRouteHandler("/secure", HandleSecure);
         demo->AddRouteHandler("/beta", HandleBeta);
-
-        // 发布/订阅相关的业务路由（框架也会直接处理 kSubscribe/kPublish；
-        // 这里用路由处理器演示"业务想自己记录订阅/发布时该怎么做"）。
-        auto topic = root->AddSubGroup("/topic");
-        topic->AddRouteHandler("/subscribe", HandleSubscribe);
-        topic->AddRouteHandler("/publish", HandleEcho);
 
         // 响应路由器：异步响应（kResponseAsync）按路由分发到业务处理器。
         auto response_root = Framework::GetResponseRouter().GetRoot();
@@ -386,12 +370,6 @@ int main(int const argc, char **argv)
     // 路由必须在 Start 之后注册也可以，但建议放在启动前后尽早注册，
     // 避免第一条请求到达时路由表还是空的。
     RegisterRoutes();
-
-    // 事件处理器（发布/订阅）。按 topic 注册的处理器优先，全局处理器兜底。
-    data_handler::SetGlobalEventHandler(
-        [](const std::string &topic, const std::vector<uint8_t> &content) {
-            std::printf("[event:global] topic=%s size=%zu\n", topic.c_str(), content.size());
-        });
 
     InstallConnectionCallbacks(framework);
 

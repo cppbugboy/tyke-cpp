@@ -6,7 +6,7 @@
  *
  * @details
  * 本文件按模块聚合所有公开头文件：
- * - core: 请求/响应处理、路由、过滤器、分发、stub、pubsub、framework
+ * - core: 请求/响应处理、路由、过滤器、分发、stub、framework
  * - common: 类型定义、工具函数、日志宏
  * - component: 线程池、时间轮、对象池、单例、上下文
  * - protocol: 帧/分片/批量/协议头的编解码，以及"字节流 → 逻辑消息"的消费者
@@ -26,7 +26,6 @@
 #include "tyke/core/log_config.h"
 #include "tyke/core/metadata_base.h"
 #include "tyke/core/metrics.h"
-#include "tyke/core/pubsub.h"
 #include "tyke/core/request.h"
 #include "tyke/core/request_filter.h"
 #include "tyke/core/request_metadata.h"

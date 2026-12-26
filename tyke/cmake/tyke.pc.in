@@ -1,11 +1,14 @@
-prefix=@CMAKE_INSTALL_PREFIX@
+prefix=@TYKE_PC_PREFIX@
 exec_prefix=${prefix}
-libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
-includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+libdir=@TYKE_PC_LIBDIR@
+includedir=@TYKE_PC_INCLUDEDIR@
 
 Name: tyke
 Description: Tyke - cross-platform local IPC framework (named pipe / unix domain socket)
 Version: @PROJECT_VERSION@
-Cflags: -I${includedir} -std=c++17
-Libs: -L${libdir} -ltyke
+# 版本宏与 CMake 导出目标的 INTERFACE_COMPILE_DEFINITIONS 保持一致：
+# 走 pkg-config 的调用方也必须拿到同一组版本数字宏（字符串由 version.h 拼出），
+# 否则两条安装路径分叉，调用方看到的版本是 0.0.0。
+Cflags: -I${includedir} -std=c++17 -DTYKE_VERSION_MAJOR=@PROJECT_VERSION_MAJOR@ -DTYKE_VERSION_MINOR=@PROJECT_VERSION_MINOR@ -DTYKE_VERSION_PATCH=@PROJECT_VERSION_PATCH@
+Libs: -L${libdir} -l@TYKE_PC_LIB_NAME@
 Libs.private: @TYKE_PC_LIBS_PRIVATE@

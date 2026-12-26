@@ -169,26 +169,6 @@ namespace tyke
         template<typename T>
         static Status Encode(T &msg, std::vector<uint8_t> &data_vec)
         {
-            return EncodeWithContent(msg, msg.content_, data_vec);
-        }
-
-        /**
-         * @brief 用外部内容缓冲编码消息，不把内容复制进消息对象。
-         *
-         * 发布订阅扇出（一个 kEvent 发给 N 个订阅者）时，各订阅者的
-         * 帧只在元数据（async_uuid）上不同，内容完全相同。若每条事件都
-         * 先 `SetContent()` 把内容复制进 Response、编码时再复制一次，就
-         * 产生 N 次多余的大块拷贝；本接口让调用方保留一份内容，编码时
-         * 只做协议层必需的那一次拷贝。
-         *
-         * @param msg 待编码的消息对象（其 content_ 不参与编码）。
-         * @param content 作为帧内容写入的外部字节缓冲。
-         * @param data_vec 输出字节流。
-         * @return 同 `Encode`。
-         */
-        template<typename T>
-        static Status EncodeWithContent(T &msg, const std::vector<uint8_t> &content, std::vector<uint8_t> &data_vec)
-        {
             std::string metadata_string;
             const Status metadata_status = msg.metadata_.ToJsonString(metadata_string);
             if (!metadata_status)
@@ -200,7 +180,7 @@ namespace tyke
 
             constexpr size_t header_size = sizeof(ProtocolHeader);
             const size_t meta_size       = metadata_string.size();
-            const size_t content_size    = content.size();
+            const size_t content_size    = msg.content_.size();
 
             // 编码侧必须做与解码侧一致的容量校验。
             if (meta_size > kMaxMetadataLen)
@@ -249,7 +229,7 @@ namespace tyke
 
             if (content_size > 0)
             {
-                std::memcpy(ptr, content.data(), content_size);
+                std::memcpy(ptr, msg.content_.data(), content_size);
             }
 
             LOG_DEBUG("Encode completed: header={} bytes, metadata={} bytes, content={} bytes, total={} bytes",
@@ -330,9 +310,20 @@ namespace tyke
                 return DecodeResult::Invalid(static_cast<uint32_t>(header_size), "metadata + content length overflow");
             }
 
-            if (vec_size < header_size + meta_len + cont_len)
+            // 逻辑消息总长（28B 头 + metadata + content）不得超过 kMaxMessageLen。
+            // 用 64 位算术先校验边界，再判断完整性/分配内存（与 Go/Rust 对齐）。
+            const uint64_t total_len = static_cast<uint64_t>(header_size) +
+                                       static_cast<uint64_t>(meta_len) +
+                                       static_cast<uint64_t>(cont_len);
+            if (total_len > kMaxMessageLenForEncode)
             {
-                LOG_DEBUG("Data incomplete: expected {} bytes, got {}", header_size + meta_len + cont_len, vec_size);
+                LOG_ERROR("Message length exceeds limit: {} > {}", total_len, kMaxMessageLenForEncode);
+                return DecodeResult::Invalid(static_cast<uint32_t>(header_size), "message length exceeds limit");
+            }
+
+            if (vec_size < total_len)
+            {
+                LOG_DEBUG("Data incomplete: expected {} bytes, got {}", total_len, vec_size);
                 return DecodeResult::Incomplete();
             }
 
@@ -346,7 +337,7 @@ namespace tyke
                 {
                     LOG_ERROR("Failed to parse metadata: {}", result.error());
                     // 元数据已完整但 JSON 解析失败：数据确定无效，整帧丢弃（与 Go 端一致）。
-                    return DecodeResult::Invalid(static_cast<uint32_t>(header_size + meta_len + cont_len),
+                    return DecodeResult::Invalid(static_cast<uint32_t>(total_len),
                                                  "metadata json parse failed: " + result.error().message());
                 }
             }
@@ -354,7 +345,7 @@ namespace tyke
             const unsigned char *content_start = data_vec.data() + header_size + meta_len;
             msg.content_.assign(content_start, content_start + cont_len);
 
-            const auto consumed = static_cast<uint32_t>(header_size + meta_len + cont_len);
+            const auto consumed = static_cast<uint32_t>(total_len);
             LOG_DEBUG("Decode completed: header={} bytes, metadata={} bytes, content={} bytes, total={} bytes",
                       header_size, meta_len, cont_len, consumed);
             return DecodeResult::Ok(consumed);

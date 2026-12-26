@@ -215,6 +215,26 @@ namespace tyke
         void SetOverloadCallback(ClientOverloadCallback callback);
 
         /**
+         * @brief 设置某条连接是否豁免跨连接预算（逃生路径）。
+         *
+         * 豁免连接跳过服务端级待派发/待写预算与进程级预算，但仍受每连接条数、
+         * 字节与待写字节上限约束。可在任意时刻切换；已入队条目按入队时的决定
+         * 归还，账本不会因切换而泄漏。
+         *
+         * @return true 找到该连接并已设置；false 连接不存在或后端不支持。
+         *
+         * @note 与 Rust `Server::set_connection_exempt`、Go `IPCServer.SetConnectionExempt` 同构。
+         */
+        bool SetConnectionExempt(ClientId id, bool exempt);
+
+        /**
+         * @brief 读取本服务端实例的跨连接预算快照（审计/诊断用）。
+         *
+         * 含待派发与待写两路计数器的上限、当前占用、高水位与拒绝次数。
+         */
+        [[nodiscard]] ServerBudgetSnapshot GetBudgetSnapshot() const;
+
+        /**
          * @brief 停止IPC服务端。
          *
          * 关闭所有客户端连接，停止监听，释放资源。

@@ -61,7 +61,7 @@ def compile_flags() -> list[str]:
         "-std=c++17",
         "-DFMT_HEADER_ONLY",
         "-DTYKE_VERSION_MAJOR=1",
-        "-DTYKE_VERSION_MINOR=0",
+        "-DTYKE_VERSION_MINOR=1",
         "-DTYKE_VERSION_PATCH=0",
         "-I" + os.path.join(TYKE_CPP, "tyke", "include"),
         "-I" + os.path.join(TYKE_CPP, "third_party", "include"),

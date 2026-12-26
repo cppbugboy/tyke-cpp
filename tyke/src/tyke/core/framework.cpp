@@ -15,7 +15,6 @@
 #include "tyke/core/data_handler.h"
 #include "tyke/core/log_config.h"
 #include "tyke/core/metrics.h"
-#include "tyke/core/pubsub.h"
 #include "tyke/core/request_stub.h"
 #include "tyke/ipc/connection_pool_factory.h"
 
@@ -156,8 +155,7 @@ namespace tyke
         server.SetOptions(options_.server_options);
         // 连接断开时回收该连接遗留的 stub 条目（promise/回调闭包）。
         server.SetDisconnectedCallback([](const ClientId client_id) {
-            size_t reclaimed    = 0;
-            size_t unsubscribed = 0;
+            size_t reclaimed = 0;
             try
             {
                 reclaimed = stub::DeleteByOwner(client_id);
@@ -166,19 +164,9 @@ namespace tyke
             {
                 LOG_WARN("Stub reclaim failed during disconnect, client_id={}", client_id);
             }
-            try
+            if (reclaimed > 0)
             {
-                unsubscribed = pubsub::GetGlobalPubSub().UnsubscribeAll(
-                    static_cast<pubsub::SubscriberOwner>(client_id));
-            }
-            catch (...)
-            {
-                LOG_WARN("Subscription reclaim failed during disconnect, client_id={}", client_id);
-            }
-            if (reclaimed > 0 || unsubscribed > 0)
-            {
-                LOG_INFO("Client {} disconnected: reclaimed {} stub entries, {} subscriptions",
-                         client_id, reclaimed, unsubscribed);
+                LOG_INFO("Client {} disconnected: reclaimed {} stub entries", client_id, reclaimed);
             }
         });
         // 背压回复：队列超限时由 ipc 层把原始消息交回来，这里回一条

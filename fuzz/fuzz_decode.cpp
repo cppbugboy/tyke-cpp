@@ -53,7 +53,7 @@ namespace
     std::vector<uint8_t> SeedResponse()
     {
         auto response = Response::Acquire();
-        response->SetResult(StatusCode::kSuccess, "ok").SetTopic("t");
+        response->SetResult(StatusCode::kSuccess, "ok");
         response->SetContent(ContentType::kText, std::string("payload"));
         std::vector<uint8_t> out;
         (void) DataProc::EncodeResponse(*response, out);

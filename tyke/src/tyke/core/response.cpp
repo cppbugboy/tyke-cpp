@@ -14,6 +14,20 @@
 
 namespace tyke
 {
+    namespace
+    {
+        /// @brief 编码失败时保留底层错误码（未分类则归为 EncodeFailed(18)），并附上调用点前缀。
+        Status EncodeFailure(const Status &encode_status, const std::string &prefix)
+        {
+            InternalErrorCode code = encode_status.error().code();
+            if (code == InternalErrorCode::kNone)
+            {
+                code = InternalErrorCode::kEncodeFailed;
+            }
+            return Status::Err(code, prefix + ": " + encode_status.error().message());
+        }
+    } // namespace
+
     /** @brief 重置响应对象至初始状态，处理移动后 state_ 为空的防御情况，并重置防重复发送标记。 */
     void Response::Reset()
     {
@@ -63,12 +77,6 @@ namespace tyke
     Response &Response::SetContent(const ContentType &content_type, const std::string &content)
     {
         return SetContent(content_type, std::vector<uint8_t>(content.begin(), content.end()));
-    }
-
-    Response &Response::SetContentType(const ContentType &content_type)
-    {
-        metadata_.SetContentType(ContentTypeMap().at(content_type));
-        return *this;
     }
 
     void Response::GetContent(std::string &content_type, std::string &content) const
@@ -122,6 +130,16 @@ namespace tyke
         return metadata_.GetMetadata(key);
     }
 
+    std::optional<bool> Response::AddMetadataJson(const std::string_view key, const nlohmann::json &value)
+    {
+        return metadata_.AddMetadataJson(key, value);
+    }
+
+    std::optional<nlohmann::json> Response::GetMetadataJson(const std::string_view key) const
+    {
+        return metadata_.GetMetadataJson(key);
+    }
+
     Response &Response::SetResult(const StatusCode status, const std::string_view reason)
     {
         metadata_.SetStatus(status).SetReason(reason);
@@ -165,7 +183,7 @@ namespace tyke
         {
             LOG_ERROR("Encode response failed: {}", encode_status.error());
             MutableState().is_send.store(false, std::memory_order_release);
-            return Status::Err(InternalErrorCode::kEncodeFailed, "encode response failed");
+            return EncodeFailure(encode_status, "encode response failed");
         }
 
         if (!send_data_handler_(client_id_, data_vec))
@@ -189,11 +207,6 @@ namespace tyke
      */
     BoolResult Response::SendAsync()
     {
-        return SendAsyncWithContent(content_);
-    }
-
-    BoolResult Response::SendAsyncWithContent(const std::vector<uint8_t> &content)
-    {
         LOG_DEBUG("SendAsync: route={}, msg_uuid={}, async_uuid={}", GetRoute(), GetMsgUuid(),
                   metadata_.GetAsyncUuid());
 
@@ -207,18 +220,18 @@ namespace tyke
 
         metadata_.SetTimestamp(utils::GenerateTimestamp());
         std::vector<uint8_t> data_vec;
-        if (const Status encode_status = DataProc::EncodeWithContent(*this, content, data_vec); !encode_status)
+        if (const Status encode_status = DataProc::Encode(*this, data_vec); !encode_status)
         {
             LOG_ERROR("Encode response failed: {}", encode_status.error());
             MutableState().is_send.store(false, std::memory_order_release);
-            return Status::Err(InternalErrorCode::kEncodeFailed, "encode response failed");
+            return EncodeFailure(encode_status, "encode response failed");
         }
 
         if (auto send_result = TransceiverProvider::Get()->SendAsync(metadata_.GetAsyncUuid(), data_vec); !send_result)
         {
             LOG_ERROR("Send async failed: {}", send_result.error());
             MutableState().is_send.store(false, std::memory_order_release);
-            return Status::Err("send async failed: " + send_result.error().message());
+            return Status::Err(send_result.error().code(), "send async failed: " + send_result.error().message());
         }
 
         LOG_DEBUG("Async response sent successfully, msg_uuid={}", GetMsgUuid());
@@ -247,17 +260,6 @@ namespace tyke
     const std::string &Response::GetAsyncUuid() const
     {
         return metadata_.GetAsyncUuid();
-    }
-
-    Response &Response::SetTopic(const std::string_view topic)
-    {
-        metadata_.SetTopic(topic);
-        return *this;
-    }
-
-    const std::string &Response::GetTopic() const
-    {
-        return metadata_.GetTopic();
     }
 
     Response &Response::SetSendDataHandler(const SendDataHandler &send_data_handler)

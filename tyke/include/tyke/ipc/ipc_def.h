@@ -288,6 +288,27 @@ namespace tyke
         ///
         /// 取 0 表示不限制（**强烈不推荐**）。
         size_t max_pending_write_bytes_per_client = kIpcDefaultMaxPendingWriteBytesPerClient;
+
+        /// @brief 服务端级待派发字节上限（本实例内所有连接的完整逻辑消息合计）
+        ///
+        /// 计费点是完整逻辑消息入每连接派发队列时的**逻辑消息字节数**（批量帧
+        /// 按整条批量帧载荷计一次）；条目被排空交付、关闭丢弃或投递被拒绝时归还。
+        /// 取 0 表示不限制（默认，保持既有部署行为）。
+        ///
+        /// 超限时与每连接队列超限走**同一条** Overloaded 反馈路径：非批量帧先交给
+        /// `SetOverloadCallback` 回包再优雅关闭该连接；批量帧不回调直接关闭。
+        /// 标了预算豁免的连接（`IpcServer::SetConnectionExempt`）跳过本预算与
+        /// 进程级预算，但仍受每连接限额约束。
+        size_t max_pending_bytes = 0;
+
+        /// @brief 服务端级待写字节上限（本实例内所有连接的待写帧合计）
+        ///
+        /// 计费点是 `SendToClient` 把整条逻辑消息帧（含分片帧头）入队时的字节数；
+        /// 按实际发送出去的字节归还，连接关闭时归还剩余额度。取 0 表示不限制
+        /// （默认）。超限时只向调用方返回 `InternalErrorCode::kOverloaded`
+        /// （`"server write budget exhausted: <id>"`），**不关闭**连接；过载回包
+        /// 本身不占本预算（仅受每连接上限约束）。
+        size_t max_pending_write_bytes = 0;
     };
 
     /// @brief 平台/实现专属的服务端参数。
@@ -464,4 +485,38 @@ namespace tyke
      * 未注册回调时直接关闭该连接。
      */
     using ClientOverloadCallback = std::function<void(ClientId, const std::vector<uint8_t> &)>;
+
+    /**
+     * @brief 单个预算计数器的只读快照（审计/诊断用）
+     *
+     * 与 Rust `CounterSnapshot`、Go `CounterSnapshot` 字段一一对应：
+     * `limit` 是当前上限（0 表示不限制）、`used` 是当前已占用量、`high_water`
+     * 是历史峰值、`rejected` 是因本计数器拒绝的累计次数。
+     */
+    struct CounterSnapshot
+    {
+        size_t limit = 0;
+        size_t used = 0;
+        size_t high_water = 0;
+        uint64_t rejected = 0;
+    };
+
+    /// @brief 服务端级预算快照：待派发与待写分开计费。
+    struct ServerBudgetSnapshot
+    {
+        CounterSnapshot dispatch;
+        CounterSnapshot write;
+    };
+
+    /**
+     * @brief 设置进程级待派发 + 待写字节上限（0 = 不限制；默认 0）
+     *
+     * 进程内所有服务端实例的已入队待派发逻辑消息字节与已入队待写帧字节合计
+     * 共用这一账本。可在任意时刻调用，只影响后续占用（已占用额度不受影响）。
+     * 与 Rust `budget::set_process_budget`、Go `SetProcessBudgetLimit` 同构。
+     */
+    TYKE_API void SetProcessBudgetLimit(size_t limit);
+
+    /// @brief 读取进程级预算快照（审计/诊断用）。
+    [[nodiscard]] TYKE_API CounterSnapshot GetProcessBudgetSnapshot();
 } // namespace tyke

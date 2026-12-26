@@ -8,16 +8,13 @@
 #include "tyke/core/data_handler.h"
 
 #include <cstring>
-#include <mutex>
 #include <nlohmann/json.hpp>
-#include <unordered_map>
 
 #include "tyke/common/log_def.h"
 #include "tyke/component/timing_wheel.h"
 #include "tyke/core/context_factory.h"
 #include "tyke/core/data_proc.h"
 #include "tyke/core/dispatcher.h"
-#include "tyke/core/pubsub.h"
 #include "tyke/core/request.h"
 #include "tyke/core/request_stub.h"
 #include "tyke/core/response.h"
@@ -26,14 +23,6 @@ namespace tyke::data_handler
 {
     namespace
     {
-        // 全局事件处理器（收到 kEvent 时调用）与按 topic 的专属处理器，线程安全。
-        //
-        // 两者共用同一把锁：kEvent 派发时要"topic 优先、全局兜底"地做一次
-        // 一致判定（见 EventHandlerFor），分开加锁反而需要额外约定锁序。
-        std::mutex g_event_handler_mutex;
-        EventHandler g_event_handler;
-        std::unordered_map<std::string, EventHandler> g_topic_event_handlers;
-
         /**
          * @brief 请求处理超时（毫秒）：元数据里的 0 视为"未设置"，回落到默认值。
          */
@@ -46,7 +35,7 @@ namespace tyke::data_handler
         /**
          * @brief 把请求类型映射为对应的响应类型。
          *
-         * 只有"请求方向"才有可供配对的响应类型；响应 / 订阅 / 事件一律返回
+         * 只有"请求方向"才有可供配对的响应类型；响应 / 未知类型一律返回
          * kNone，调用方据此放弃回包（避免回声风暴）。
          */
         MessageType ReplyTypeFor(const MessageType request_type) noexcept
@@ -157,7 +146,7 @@ namespace tyke::data_handler
          *
          * ## 做法
          *
-         * 只对"请求方向"回包；响应 / 订阅 / 事件一律不回，避免两端互相回包
+         * 只对"请求方向"回包；响应 / 未知类型一律不回，避免两端互相回包
          * 形成回声风暴。元数据解不出来（没有 msg_uuid）时降级为"只记日志"，
          * 因为回一条对不上号的响应对调用方毫无价值。
          *
@@ -200,44 +189,6 @@ namespace tyke::data_handler
         }
 
     } // namespace
-
-    void SetGlobalEventHandler(EventHandler handler)
-    {
-        std::lock_guard<std::mutex> lock(g_event_handler_mutex);
-        g_event_handler = std::move(handler);
-    }
-
-    void SubscribeEventHandler(const std::string &topic, EventHandler handler)
-    {
-        if (topic.empty())
-        {
-            LOG_WARN("SubscribeEventHandler ignored: empty topic");
-            return;
-        }
-        std::lock_guard<std::mutex> lock(g_event_handler_mutex);
-        if (!handler)
-        {
-            g_topic_event_handlers.erase(topic);
-            return;
-        }
-        g_topic_event_handlers[topic] = std::move(handler);
-    }
-
-    void UnsubscribeEventHandler(const std::string &topic)
-    {
-        std::lock_guard<std::mutex> lock(g_event_handler_mutex);
-        g_topic_event_handlers.erase(topic);
-    }
-
-    EventHandler EventHandlerFor(const std::string &topic)
-    {
-        std::lock_guard<std::mutex> lock(g_event_handler_mutex);
-        if (const auto it = g_topic_event_handlers.find(topic); it != g_topic_event_handlers.end())
-        {
-            return it->second;
-        }
-        return g_event_handler;
-    }
 
     /**
      * @brief IPC 数据回调入口。
@@ -408,87 +359,9 @@ namespace tyke::data_handler
                     }
                     break;
                 }
-                case MessageType::kSubscribe:
-                case MessageType::kUnsubscribe:
-                {
-                    const auto tyke_request_ptr      = Request::Acquire();
-                    const DecodeResult decode_result = DataProc::DecodeRequest(data_vec, *tyke_request_ptr);
-                    if (decode_result.ok())
-                    {
-                        LOG_DEBUG("Processing pubsub (subscribe/unsubscribe), route={}, msg_type={}",
-                                  tyke_request_ptr->GetRoute(), static_cast<int>(header.msg_type));
-                        PubSubHandler(*tyke_request_ptr, client_id, header.msg_type, send_data_handler);
-                    }
-                    else
-                    {
-                        if (decode_result.state == DecodeState::kIncomplete)
-                        {
-                            LOG_WARN("Decode pubsub request failed, data incomplete, waiting for more data");
-                            return ConsumeResult::Incomplete();
-                        }
-                        LOG_WARN("Decode pubsub request failed, invalid data, discarding: {}", decode_result.message);
-                        return ConsumeResult::Discard();
-                    }
-                    break;
-                }
-                case MessageType::kPublish:
-                {
-                    const auto tyke_request_ptr      = Request::Acquire();
-                    const DecodeResult decode_result = DataProc::DecodeRequest(data_vec, *tyke_request_ptr);
-                    if (decode_result.ok())
-                    {
-                        LOG_DEBUG("Processing publish, topic={}", tyke_request_ptr->GetTopic());
-                        PublishHandler(*tyke_request_ptr, send_data_handler);
-                    }
-                    else
-                    {
-                        if (decode_result.state == DecodeState::kIncomplete)
-                        {
-                            LOG_WARN("Decode publish request failed, data incomplete, waiting for more data");
-                            return ConsumeResult::Incomplete();
-                        }
-                        LOG_WARN("Decode publish request failed, invalid data, discarding: {}", decode_result.message);
-                        return ConsumeResult::Discard();
-                    }
-                    break;
-                }
-                case MessageType::kEvent:
-                {
-                    const auto tyke_response_ptr     = Response::Acquire();
-                    const DecodeResult decode_result = DataProc::DecodeResponse(data_vec, *tyke_response_ptr);
-                    if (decode_result.ok())
-                    {
-                        LOG_DEBUG("Processing event, topic={}, msg_uuid={}", tyke_response_ptr->GetTopic(),
-                                  tyke_response_ptr->GetMsgUuid());
-                        // topic 专属处理器优先，全局处理器兜底（与 Go 侧一致）。
-                        const auto topic   = tyke_response_ptr->GetTopic();
-                        const auto handler = EventHandlerFor(topic);
-                        if (handler)
-                        {
-                            std::string content_type;
-                            std::vector<uint8_t> content;
-                            tyke_response_ptr->GetContent(content_type, content);
-                            handler(topic, content);
-                        }
-                        else
-                        {
-                            LOG_WARN("No event handler registered, dropping event, topic={}", topic);
-                        }
-                    }
-                    else
-                    {
-                        if (decode_result.state == DecodeState::kIncomplete)
-                        {
-                            LOG_WARN("Decode event failed, data incomplete, waiting for more data");
-                            return ConsumeResult::Incomplete();
-                        }
-                        LOG_WARN("Decode event failed, invalid data, discarding: {}", decode_result.message);
-                        return ConsumeResult::Discard();
-                    }
-                    break;
-                }
                 default:
-                    LOG_WARN("Unknown message type: {}", static_cast<int>(header.msg_type));
+                    LOG_WARN("Unknown message type: {} (no reply)",
+                             static_cast<uint32_t>(header.msg_type));
                     break;
             }
             // 处理成功：整条已重组消息已被消费。
@@ -690,149 +563,6 @@ namespace tyke::data_handler
             default:
                 LOG_WARN("Unknown response type: {}", static_cast<int>(response.GetMessageType()));
                 break;
-        }
-    }
-
-    /**
-     * @brief 发布/订阅订阅/取消订阅处理器。
-     *
-     * 从请求中取出 topic，更新全局 PubSub 订阅表，并向请求方回发一条
-     * 确认响应（kResponse，含订阅结果状态码）。
-     *
-     * @param request 已解码的订阅/取消订阅请求
-     * @param client_id 订阅方客户端ID
-     * @param msg_type kSubscribe 或 kUnsubscribe
-     * @param send_data_handler 回发确认响应的发送回调
-     */
-    void PubSubHandler(Request &request, const ClientId client_id, const MessageType msg_type,
-                       const SendDataHandler &send_data_handler)
-    {
-        LOG_DEBUG("PubSubHandler: client_id={}, msg_type={}, topic={}", client_id, static_cast<int>(msg_type),
-                  request.GetTopic());
-
-        const auto response_ptr = Response::Acquire();
-        response_ptr->SetClientId(client_id)
-            .SetMessageType(MessageType::kResponse)
-            .SetRoute(request.GetRoute())
-            .SetMsgUuid(request.GetMsgUuid())
-            .SetModule(request.GetModule())
-            .SetAsyncUuid(request.GetAsyncUuid())
-            .SetSendDataHandler(send_data_handler);
-
-        const std::string topic      = request.GetTopic();
-        const std::string subscriber = request.GetAsyncUuid();
-        if (topic.empty())
-        {
-            LOG_WARN("PubSub {} with empty topic, client_id={}", static_cast<int>(msg_type), client_id);
-            // 空 topic 是**调用方参数错误**，重试同样的请求不会成功，
-            // 因此回 kInvalidArgument 而不是可重试类状态码。
-            response_ptr->SetResult(StatusCode::kInvalidArgument, "empty topic");
-            if (auto send_result = response_ptr->Send(); !send_result)
-            {
-                LOG_ERROR("Send pubsub response failed: {}", send_result.error());
-            }
-            return;
-        }
-
-        bool ok = false;
-        if (msg_type == MessageType::kSubscribe)
-        {
-            // 订阅键为订阅方的监听器 async_uuid，服务端通过 SendAsync 向其推送事件。
-            //
-            // 但 IPC 上收到的订阅请求几乎总是走**短命控制连接**
-            // （Request::Subscribe 用同步发送，每条请求独占一条连接、读完即关），
-            // 而真正收事件的地址是请求里的 listener async_uuid，不是这条连接。
-            // 若仍按连接回收，订阅会在 ACK 之后立刻被清掉，表现为 subscribe
-            // 成功、publish 成功、订阅端永远收不到事件。
-            //
-            // 因此这里把该 owner 标记为"控制连接"：连接断开时由
-            // PubSub::UnsubscribeAll 把订阅转为进程级，而不是删除。
-            // 进程级订阅的生命周期由 listener 自身决定；失效的订阅仍由
-            // PublishHandler 的"投递失败 → 退订"懒清理兜底。
-            // 需要"随连接回收"语义的上层，可直接调用 PubSub API（不走 IPC），
-            // 其行为保持不变。
-            const auto owner = static_cast<pubsub::SubscriberOwner>(client_id);
-            pubsub::GetGlobalPubSub().MarkOwnerClosed(owner);
-            ok = pubsub::GetGlobalPubSub().Subscribe(topic, subscriber, owner);
-        }
-        else
-        {
-            pubsub::GetGlobalPubSub().Unsubscribe(topic, subscriber);
-            ok = true;
-        }
-
-        response_ptr->SetResult(ok ? StatusCode::kSuccess : StatusCode::kFailure,
-                                ok ? "ok" : "subscribe failed");
-        if (auto send_result = response_ptr->Send(); !send_result)
-        {
-            LOG_ERROR("Send pubsub response failed: {}", send_result.error());
-        }
-    }
-
-    /**
-     * @brief 发布处理器。
-     *
-     * 从请求中取出 topic，向该主题的所有订阅者广播一条 kEvent 消息。
-     * 每个订阅者独立发送（send_data_handler 按 client_id 定向推送）。
-     *
-     * @param request 已解码的发布请求（含 topic 与内容）
-     * @param send_data_handler 向订阅者推送事件的发送回调
-     */
-    void PublishHandler(Request &request, const SendDataHandler &send_data_handler)
-    {
-        (void) send_data_handler; // 事件通过订阅者 async_uuid 的 SendAsync 投递，无需 send_data_handler。
-        const std::string topic = request.GetTopic();
-        if (topic.empty())
-        {
-            LOG_WARN("Publish called with empty topic");
-            return;
-        }
-
-        std::string content_type;
-        std::vector<uint8_t> content;
-        request.GetContent(content_type, content);
-        LOG_DEBUG("PublishHandler: topic={}, content_type={}, content_size={}", topic, content_type, content.size());
-
-        // 快照：锁内只拷贝 shared_ptr（O(1)），遍历在锁外（见 pubsub.h 的说明）。
-        const auto subscribers = pubsub::GetGlobalPubSub().SubscribersOf(topic);
-        if (subscribers->empty())
-        {
-            LOG_DEBUG("Publish to topic '{}' has no subscribers", topic);
-            return;
-        }
-
-        // 将内容类型字符串映射回 ContentType 枚举（未知类型回退到 kBinary）。
-        ContentType ctype = ContentType::kBinary;
-        for (const auto &[key, name] : ContentTypeMap())
-        {
-            if (name == content_type)
-            {
-                ctype = key;
-                break;
-            }
-        }
-
-        // 向每个订阅者的监听器 async_uuid 推送 kEvent 消息（复用异步响应投递）。
-        //
-        // 扇出优化：各订阅者的帧只有 async_uuid 不同，内容完全一样。这里只
-        // 设置内容类型，发送时把同一份 `content` 交给 SendAsyncWithContent，
-        // 避免每条事件先把内容复制进 Response、编码时再复制一次（内容拷贝
-        // 从 2×N 次降到 N 次）。
-        for (const std::string &subscriber : *subscribers)
-        {
-            const auto event_ptr = Response::Acquire();
-            event_ptr->SetMessageType(MessageType::kEvent)
-                .SetAsyncUuid(subscriber)
-                .SetRoute(request.GetRoute())
-                .SetModule(request.GetModule())
-                .SetTopic(topic)
-                .SetContentType(ctype);
-            if (auto send_result = event_ptr->SendAsyncWithContent(content); !send_result)
-            {
-                LOG_WARN("Send event to subscriber {} failed, unsubscribing: {}", subscriber, send_result.error());
-                // 懒清理：投递失败说明订阅者监听器已失效，移除其订阅，避免持续推送。
-                pubsub::GetGlobalPubSub().Unsubscribe(topic, subscriber);
-            }
         }
     }
 

@@ -6,19 +6,27 @@
  * 而不是"没抛异常就算过"。
  */
 
+#include <cmath>
+#include <cstdint>
 #include <cstring>
+#include <limits>
+#include <optional>
 #include <string>
 #include <vector>
+
+#include <nlohmann/json.hpp>
 
 #include <catch2/catch.hpp>
 
 #include "test_util.h"
 
 #include "tyke/common/tyke_def.h"
+#include "tyke/common/result.h"
 #include "tyke/core/data_proc.h"
 #include "tyke/core/request.h"
 #include "tyke/core/response.h"
 #include "tyke/protocol/frame.h"
+#include "tyke/protocol/frame_pipeline.h"
 
 namespace
 {
@@ -851,4 +859,765 @@ TEST_CASE("codec: version mismatch never reports a discard size beyond the buffe
     CHECK(result.state == DecodeState::kInvalid);
     CHECK(result.consumed > 0);
     CHECK(result.consumed <= static_cast<uint32_t>(bytes.size()));
+}
+
+// =========================================================================
+// 逻辑消息总长度边界（28B 头 + metadata + content ≤ 1 MiB）
+// =========================================================================
+
+namespace
+{
+    std::vector<uint8_t> MakeRawHeader(const uint32_t meta_len, const uint32_t cont_len)
+    {
+        std::vector<uint8_t> bytes(tyke::kProtocolHeaderSize, 0);
+        std::memcpy(bytes.data(), tyke::kProtocolMagic, 4);
+        const uint32_t version = tyke::kProtocolVersion;
+        std::memcpy(bytes.data() + 8, &version, sizeof(version));
+        std::memcpy(bytes.data() + 20, &meta_len, sizeof(meta_len));
+        std::memcpy(bytes.data() + 24, &cont_len, sizeof(cont_len));
+        return bytes;
+    }
+} // namespace
+
+TEST_CASE("codec: total length above 1MiB is invalid even with a header-only buffer",
+          "[codec][limits][bounds]")
+{
+    using namespace tyke;
+
+    // metadata 取上限 256 KiB，content 恰好让 total = 1 MiB + 1
+    const uint32_t meta       = kMaxMetadataLen;
+    const uint32_t cont_exact = kProtocolMaxMessageLen - kProtocolHeaderSize - meta + 1;
+    CHECK(meta + kProtocolHeaderSize + cont_exact == kProtocolMaxMessageLen + 1);
+
+    auto bytes        = MakeRawHeader(meta, cont_exact);
+    auto decoded      = Request::Acquire();
+    const auto result = DataProc::DecodeRequest(bytes, *decoded);
+    CHECK_FALSE(result.ok());
+    // 头部完整且总长越界：确定无效，丢弃 28B 头（不能报 Incomplete 永远等待）
+    CHECK(result.state == DecodeState::kInvalid);
+    CHECK(result.consumed == kProtocolHeaderSize);
+
+    // 同样适用于 Response 路径
+    std::vector<uint8_t> rbytes = MakeRawHeader(0, kMaxContentLen);
+    // content = 1 MiB 也超过 1 MiB - 28
+    auto response = Response::Acquire();
+    const auto r  = DataProc::DecodeResponse(rbytes, *response);
+    CHECK(r.state == DecodeState::kInvalid);
+    CHECK(r.consumed == kProtocolHeaderSize);
+}
+
+TEST_CASE("codec: total length exactly at 1MiB is accepted when complete and incomplete otherwise",
+          "[codec][limits][bounds]")
+{
+    using namespace tyke;
+
+    // 空 metadata + content = 1 MiB - 28：总长恰好 1 MiB。
+    const uint32_t meta = 0;
+    const uint32_t cont = kProtocolMaxMessageLen - kProtocolHeaderSize; // 1 MiB - 28
+    CHECK(cont <= kMaxContentLen);
+
+    auto bytes   = MakeRawHeader(meta, cont);
+    auto decoded = Request::Acquire();
+    // 缓冲区只有头：长度合法但数据不完整 → Incomplete, consumed=0
+    const auto incomplete = DataProc::DecodeRequest(bytes, *decoded);
+    CHECK(incomplete.state == DecodeState::kIncomplete);
+    CHECK(incomplete.consumed == 0);
+
+    // 补齐到恰好 1 MiB：Decode 应成功并通过 DecodeRequest 完成
+    std::vector<uint8_t> full(bytes);
+    full.resize(kProtocolMaxMessageLen, 0x41);
+    auto full_decoded = Request::Acquire();
+    // 0x41 不是合法 JSON 也没关系（元数据为空），内容为原始字节
+    const auto ok = DataProc::DecodeRequest(full, *full_decoded);
+    CHECK(ok.ok());
+    CHECK(ok.consumed == kProtocolMaxMessageLen);
+    std::string ct;
+    std::vector<uint8_t> out;
+    full_decoded->GetContent(ct, out);
+    CHECK(out.size() == cont);
+
+    // 多 1 字节声明（total = 1 MiB + 1）且完整缓冲区 → Invalid，丢弃 28B
+    auto over = MakeRawHeader(meta, cont + 1);
+    over.resize(kProtocolMaxMessageLen + 1, 0x41);
+    auto over_decoded = Request::Acquire();
+    const auto bad    = DataProc::DecodeRequest(over, *over_decoded);
+    CHECK(bad.state == DecodeState::kInvalid);
+    CHECK(bad.consumed == kProtocolHeaderSize);
+}
+
+TEST_CASE("codec: wide arithmetic keeps meta+content over 32-bit range out of overflow",
+          "[codec][limits][bounds]")
+{
+    using namespace tyke;
+    // 两项各自合法但相加远超 uint32：也必须被长度检查拒绝，而不是溢出成小值
+    auto bytes   = MakeRawHeader(kMaxMetadataLen, kMaxContentLen);
+    auto decoded = Request::Acquire();
+    const auto r = DataProc::DecodeRequest(bytes, *decoded);
+    CHECK(r.state == DecodeState::kInvalid);
+    CHECK(r.consumed == kProtocolHeaderSize);
+}
+
+TEST_CASE("frame: BuildFrameChecked rejects payload over the 1MiB frame limit with kMessageTooLarge",
+          "[frame][limits]")
+{
+    using namespace tyke;
+    std::vector<uint8_t> payload(frame::kMaxFramePayloadLen + 1, 0x01);
+    std::vector<uint8_t> frame_bytes;
+    const auto result = frame::FrameParser::BuildFrameChecked(frame::kMsgData, payload, frame_bytes);
+    REQUIRE_FALSE(result.has_value());
+    CHECK(result.error().code() == InternalErrorCode::kMessageTooLarge);
+    CHECK(frame_bytes.empty());
+    // 兼容：BuildFrame 旧签名返回空
+    CHECK(frame::FrameParser::BuildFrame(frame::kMsgData, payload).empty());
+
+    // 恰好上限允许
+    payload.resize(frame::kMaxFramePayloadLen);
+    std::vector<uint8_t> ok_frame;
+    REQUIRE(frame::FrameParser::BuildFrameChecked(frame::kMsgData, payload, ok_frame).has_value());
+    CHECK(ok_frame.size() == frame::kFrameHeaderSize + frame::kMaxFramePayloadLen);
+}
+
+TEST_CASE("frame: client pipeline delivers each logical message separately",
+          "[frame][pipeline]")
+{
+    using namespace tyke;
+    using namespace tyke::protocol::detail;
+
+    std::vector<uint8_t> raw;
+    frame::FragmentReassembler reassembler;
+    std::vector<uint8_t> plain;
+
+    // 空 data 帧 → 一条空逻辑消息
+    auto empty_frame = frame::FrameParser::BuildFrame(frame::kMsgData, {});
+    raw.insert(raw.end(), empty_frame.begin(), empty_frame.end());
+    auto out = ProcessClientFrames(raw, reassembler, plain);
+    CHECK(out.got_message);
+    CHECK_FALSE(out.failed);
+    REQUIRE(out.messages.size() == 1);
+    CHECK(out.messages[0].empty());
+    CHECK(raw.empty());
+
+    // 批量帧 → 子消息逐条列出
+    std::vector<uint8_t> batch_payload;
+    // 空子消息在批量编码阶段即被拒绝（整批失败）
+    CHECK_FALSE(frame::FrameParser::BuildBatchPayload({{1, 2}, {}, {3}}, batch_payload));
+    REQUIRE(frame::FrameParser::BuildBatchPayload({{1, 2}, {3}, {4, 5}}, batch_payload));
+    auto batch = frame::FrameParser::BuildFrame(frame::kMsgBatch, batch_payload);
+    raw.insert(raw.end(), batch.begin(), batch.end());
+    out = ProcessClientFrames(raw, reassembler, plain);
+    CHECK(out.got_message);
+    REQUIRE(out.messages.size() == 3);
+    CHECK(out.messages[0] == std::vector<uint8_t>({1, 2}));
+    CHECK(out.messages[1] == std::vector<uint8_t>({3}));
+    CHECK(out.messages[2] == std::vector<uint8_t>({4, 5}));
+
+    // 半帧保留；分片未完成不交付；完成时整条交付
+    plain.clear();
+    auto frag = frame::FrameParser::BuildFrame(frame::kMsgDataFragment,
+                                               [] {
+                                                   std::vector<uint8_t> p{5, 0, 0, 0, 0, 0, 0, 0};
+                                                   p.push_back(9);
+                                                   return p;
+                                               }());
+    raw.assign(frag.begin(), frag.end() - 2);
+    out = ProcessClientFrames(raw, reassembler, plain);
+    CHECK_FALSE(out.got_message);
+    CHECK_FALSE(out.failed);
+    CHECK(out.messages.empty());
+    CHECK(raw.size() == frag.size() - 2);
+    raw.insert(raw.end(), frag.end() - 2, frag.end());
+    out = ProcessClientFrames(raw, reassembler, plain);
+    CHECK_FALSE(out.got_message);
+    CHECK(out.messages.empty());
+    // 上面 total=5 只给了 1 字节，需要补齐剩余 4 字节（offset=1 起一块）。
+    std::vector<uint8_t> rest{5, 0, 0, 0, 1, 0, 0, 0, 6, 7, 8, 9};
+    auto rest_frame = frame::FrameParser::BuildFrame(frame::kMsgDataFragment, rest);
+    raw.insert(raw.end(), rest_frame.begin(), rest_frame.end());
+    out = ProcessClientFrames(raw, reassembler, plain);
+    CHECK(out.got_message);
+    REQUIRE(out.messages.size() == 1);
+    CHECK(out.messages[0] == std::vector<uint8_t>({9, 6, 7, 8, 9}));
+
+    // 有效 data 帧后跟未知帧类型：先交付有效消息，再报失败
+    raw.clear();
+    plain.clear();
+    auto good = frame::FrameParser::BuildFrame(frame::kMsgData, {7});
+    std::vector<uint8_t> bad{1, 0, 0, 0, 99};
+    raw.insert(raw.end(), good.begin(), good.end());
+    raw.insert(raw.end(), bad.begin(), bad.end());
+    out = ProcessClientFrames(raw, reassembler, plain);
+    CHECK(out.got_message);
+    CHECK(out.failed);
+    REQUIRE(out.messages.size() == 1);
+    CHECK(out.messages[0] == std::vector<uint8_t>({7}));
+}
+
+// =========================================================================
+// 元数据保真（PROTOCOL.md §6 / TYKE-PROTO-META-002）
+// 区分协议解析（DecodeRequest/DecodeResponse）、SDK 访问（AddMetadataJson/GetMetadataJson，
+// 兼容既有标量 AddMetadata/GetMetadata）与再编码。
+// =========================================================================
+
+namespace
+{
+    /// @brief 造一个带真实元数据/内容的原始帧（msg_type 默认 kRequest）。
+    std::vector<uint8_t> MakeMetaFrame(const std::string &meta, const std::vector<uint8_t> &content,
+                                       const tyke::MessageType msg_type = tyke::MessageType::kRequest)
+    {
+        std::vector<uint8_t> bytes = MakeRawHeader(static_cast<uint32_t>(meta.size()),
+                                                   static_cast<uint32_t>(content.size()));
+        const auto type            = static_cast<uint32_t>(msg_type);
+        std::memcpy(bytes.data() + 4, &type, sizeof(type));
+        bytes.insert(bytes.end(), meta.begin(), meta.end());
+        bytes.insert(bytes.end(), content.begin(), content.end());
+        return bytes;
+    }
+
+    /// @brief 从原始帧中取 metadata 段并解析为 nlohmann::json（不校验，仅用于断言）。
+    nlohmann::json FrameMetaJson(const std::vector<uint8_t> &raw)
+    {
+        const uint32_t meta_len = *reinterpret_cast<const uint32_t *>(raw.data() + 20);
+        return nlohmann::json::parse(raw.begin() + 28, raw.begin() + 28 + meta_len);
+    }
+
+    /// @brief §6.3 语义相等：对象键集递归、数组有序、整数精确、int/float 数值相等。
+    bool SemEq(const nlohmann::json &a, const nlohmann::json &b)
+    {
+        if (a.is_object() && b.is_object())
+        {
+            if (a.size() != b.size())
+                return false;
+            for (auto it = a.begin(); it != a.end(); ++it)
+            {
+                if (!b.contains(it.key()) || !SemEq(it.value(), b.at(it.key())))
+                    return false;
+            }
+            return true;
+        }
+        if (a.is_array() && b.is_array())
+        {
+            if (a.size() != b.size())
+                return false;
+            for (size_t i = 0; i < a.size(); ++i)
+            {
+                if (!SemEq(a[i], b[i]))
+                    return false;
+            }
+            return true;
+        }
+        if (a.is_number() && b.is_number())
+        {
+            if (a.is_number_float() || b.is_number_float())
+            {
+                return a.get<double>() == b.get<double>();
+            }
+            if (a.is_number_unsigned() && b.is_number_unsigned())
+                return a.get<uint64_t>() == b.get<uint64_t>();
+            if (a.is_number_integer() && b.is_number_integer())
+                return a.get<int64_t>() == b.get<int64_t>();
+            // 有符号/无符号混合：非负的 unsigned 与 signed 比较
+            const auto as_i = [](const nlohmann::json &j, int64_t &out) {
+                if (j.is_number_unsigned())
+                {
+                    const uint64_t u = j.get<uint64_t>();
+                    if (u > static_cast<uint64_t>((std::numeric_limits<int64_t>::max)()))
+                        return false;
+                    out = static_cast<int64_t>(u);
+                    return true;
+                }
+                out = j.get<int64_t>();
+                return true;
+            };
+            int64_t x = 0, y = 0;
+            return as_i(a, x) && as_i(b, y) && x == y;
+        }
+        return a == b;
+    }
+
+    /// @brief 解码失败且丢弃长度等于整帧（§6.1：整帧作废）。
+    bool RequestDecodeRejects(const std::vector<uint8_t> &frame)
+    {
+        auto req          = tyke::Request::Acquire();
+        const auto result = tyke::DataProc::DecodeRequest(frame, *req);
+        return result.state == tyke::DecodeState::kInvalid && result.consumed == frame.size();
+    }
+
+    bool ResponseDecodeRejects(const std::vector<uint8_t> &frame)
+    {
+        auto resp         = tyke::Response::Acquire();
+        const auto result = tyke::DataProc::DecodeResponse(frame, *resp);
+        return result.state == tyke::DecodeState::kInvalid && result.consumed == frame.size();
+    }
+} // namespace
+
+TEST_CASE("codec: metadata fidelity - request arbitrary JSON round-trip", "[codec][metadata][fidelity]")
+{
+    using namespace tyke;
+
+    const std::string meta = R"({"module":"m","route":"/r","timeout":1500,)"
+                             R"("x-obj":{"a":[1,null,"中文",[],{}],"b":{"c":true}},)"
+                             R"("x-empty":"","x-arr":[],"x-null":null,)"
+                             R"("x-s":"\"\\/\b\f\n\r\t\u0000"})";
+    const auto src         = MakeMetaFrame(meta, {'b', 'o', 'd', 'y'});
+
+    auto req          = Request::Acquire();
+    const auto result = DataProc::DecodeRequest(src, *req);
+    REQUIRE(result.state == DecodeState::kOk);
+    CHECK(result.consumed == src.size());
+    CHECK(req->GetModule() == "m");
+    CHECK(req->GetRoute() == "/r");
+    CHECK(req->GetTimeout() == 1500);
+
+    const auto obj = req->GetMetadataJson("x-obj");
+    REQUIRE(obj.has_value());
+    CHECK(obj->is_object());
+    const auto &a = obj->at("a");
+    REQUIRE(a.is_array());
+    REQUIRE(a.size() == 5);
+    CHECK(a[0] == 1);
+    CHECK(a[1].is_null());
+    CHECK(a[2] == "中文");
+    CHECK(a[3].is_array());
+    CHECK(a[3].empty());
+    CHECK(a[4].is_object());
+    CHECK(a[4].empty());
+    CHECK(obj->at("b").at("c") == true);
+
+    // 合法嵌套值不得被字符串化；旧标量 getter 对非标量返回 nullopt 而不是 dump 字符串。
+    CHECK_FALSE(req->GetMetadata("x-obj").has_value());
+
+    const auto null_v = req->GetMetadataJson("x-null");
+    REQUIRE(null_v.has_value());
+    CHECK(null_v->is_null());
+    CHECK(req->GetMetadata("x-null").has_value()); // 显式 null 与缺失可区分
+    CHECK_FALSE(req->GetMetadata("x-missing").has_value());
+    CHECK_FALSE(req->GetMetadataJson("x-missing").has_value());
+
+    const auto empty_v = req->GetMetadataJson("x-empty");
+    REQUIRE(empty_v.has_value());
+    CHECK(empty_v->is_string());
+    CHECK(empty_v->get<std::string>().empty());
+
+    const auto arr_v = req->GetMetadataJson("x-arr");
+    REQUIRE(arr_v.has_value());
+    CHECK(arr_v->is_array());
+    CHECK(arr_v->empty());
+
+    const auto s_v = req->GetMetadataJson("x-s");
+    REQUIRE(s_v.has_value());
+    CHECK(s_v->get<std::string>() == std::string("\"\\/\b\f\n\r\t\0", 9));
+
+    // 经 Request 再编码：源值与目标值在 §6.3 语义下相等。
+    std::vector<uint8_t> reencoded;
+    REQUIRE(DataProc::EncodeRequest(*req, reencoded).has_value());
+    const auto meta_json = FrameMetaJson(reencoded);
+    CHECK(meta_json.contains("x-obj"));
+    CHECK(meta_json.at("x-obj").is_object());
+    CHECK(meta_json.at("x-null").is_null());
+    CHECK(meta_json.at("x-arr").is_array());
+    CHECK(meta_json.at("x-arr").empty());
+    CHECK(meta_json.at("x-empty") == "");
+    CHECK(meta_json.at("module") == "m");
+    CHECK(meta_json.at("route") == "/r");
+    CHECK(meta_json.at("timeout") == 1500);
+
+    auto dst      = Request::Acquire();
+    const auto r2 = DataProc::DecodeRequest(reencoded, *dst);
+    REQUIRE(r2.state == DecodeState::kOk);
+    for (const std::string key : {"x-obj", "x-empty", "x-arr", "x-null", "x-s"})
+    {
+        const auto a_v = req->GetMetadataJson(key);
+        const auto b_v = dst->GetMetadataJson(key);
+        REQUIRE(a_v.has_value());
+        REQUIRE(b_v.has_value());
+        CHECK(SemEq(*a_v, *b_v));
+    }
+    CHECK_FALSE(dst->GetMetadataJson("x-missing").has_value());
+    std::string dst_ct;
+    std::string dst_content;
+    dst->GetContent(dst_ct, dst_content);
+    CHECK(dst_content == "body");
+}
+
+TEST_CASE("codec: metadata fidelity - big integers stay exact", "[codec][metadata][fidelity]")
+{
+    using namespace tyke;
+    const std::string meta = R"({"big":9007199254740993,"max":18446744073709551615,)"
+                             R"("min":-9223372036854775808,"ft":1.0,"fe":1e2,"neg0":-0.0})";
+    auto req               = Request::Acquire();
+    REQUIRE(DataProc::DecodeRequest(MakeMetaFrame(meta, {}), *req).state == DecodeState::kOk);
+
+    const auto big = req->GetMetadataJson("big");
+    REQUIRE(big.has_value());
+    CHECK(big->is_number_integer());
+    CHECK(big->get<int64_t>() == 9007199254740993LL);
+    const auto max = req->GetMetadataJson("max");
+    REQUIRE(max.has_value());
+    CHECK(max->is_number_unsigned());
+    CHECK(max->get<uint64_t>() == 18446744073709551615ULL);
+    const auto min = req->GetMetadataJson("min");
+    REQUIRE(min.has_value());
+    CHECK(min->get<int64_t>() == (std::numeric_limits<int64_t>::min)());
+
+    std::vector<uint8_t> reencoded;
+    REQUIRE(DataProc::EncodeRequest(*req, reencoded).has_value());
+    const auto meta_len = *reinterpret_cast<const uint32_t *>(reencoded.data() + 20);
+    const std::string body(reencoded.begin() + 28, reencoded.begin() + 28 + meta_len);
+    CHECK(body.find("9007199254740993") != std::string::npos);
+    CHECK(body.find("18446744073709551615") != std::string::npos);
+    CHECK(body.find("-9223372036854775808") != std::string::npos);
+    CHECK(body.find("9007199254740992") == std::string::npos); // 不得被 float64 近似
+    const auto meta_json = FrameMetaJson(reencoded);
+    // §6.3：1.0 ≡ 1, 1e2 ≡ 100, -0.0 ≡ 0（二进制 64 位浮点语义）
+    CHECK(SemEq(meta_json.at("ft"), nlohmann::json(1)));
+    CHECK(SemEq(meta_json.at("fe"), nlohmann::json(100)));
+    CHECK(SemEq(meta_json.at("neg0"), nlohmann::json(0)));
+}
+
+TEST_CASE("codec: metadata fidelity - reserved keys union", "[codec][metadata][fidelity]")
+{
+    using namespace tyke;
+
+    // 请求里的 status/reason 属于保留键并集：不进入自定义 headers，也不写出。
+    const std::string req_meta = R"({"module":"m","status":7,"reason":"r","route":"/a","x":1})";
+    auto req                   = Request::Acquire();
+    REQUIRE(DataProc::DecodeRequest(MakeMetaFrame(req_meta, {}), *req).state == DecodeState::kOk);
+    CHECK_FALSE(req->GetMetadata("status").has_value());
+    CHECK_FALSE(req->GetMetadataJson("status").has_value());
+    CHECK_FALSE(req->GetMetadata("reason").has_value());
+    CHECK_FALSE(req->GetMetadata("module").has_value());
+    CHECK(req->GetMetadataJson("x")->get<int64_t>() == 1);
+
+    // 自定义 header 尝试设置保留键：不覆盖已知字段，也不写出。
+    CHECK(req->AddMetadata("module", JsonValue{std::string("evil")}).has_value());
+    CHECK(req->AddMetadataJson("status", nlohmann::json(99)).has_value());
+    CHECK(req->AddMetadataJson("reason", nlohmann::json("evil")).has_value());
+    std::vector<uint8_t> raw;
+    REQUIRE(DataProc::EncodeRequest(*req, raw).has_value());
+    const auto m = FrameMetaJson(raw);
+    CHECK(m.at("module") == "m");
+    CHECK_FALSE(m.contains("status"));
+    CHECK_FALSE(m.contains("reason"));
+
+    // 响应：已知字段优先于同名 header。
+    auto resp = Response::Acquire();
+    resp->SetResult(StatusCode::kSuccess, "ok");
+    CHECK(resp->AddMetadataJson("status", nlohmann::json(123)).has_value());
+    CHECK(resp->AddMetadata("reason", JsonValue{std::string("nope")}).has_value());
+    std::vector<uint8_t> rraw;
+    REQUIRE(DataProc::EncodeResponse(*resp, rraw).has_value());
+    const auto rm = FrameMetaJson(rraw);
+    CHECK(rm.at("status") == 1);
+    CHECK(rm.at("reason") == "ok");
+}
+
+TEST_CASE("codec: metadata fidelity - stale headers and content cleared on re-decode",
+          "[codec][metadata][fidelity]")
+{
+    using namespace tyke;
+    auto req = Request::Acquire();
+    REQUIRE(DataProc::DecodeRequest(MakeMetaFrame(R"({"old":1,"keep":"a"})", {'b', 'o', 'd', 'y'}), *req).state ==
+            DecodeState::kOk);
+    CHECK(req->GetMetadata("old").has_value());
+    CHECK(req->GetMetadata("keep").has_value());
+
+    REQUIRE(DataProc::DecodeRequest(MakeMetaFrame(R"({"fresh":2})", {}), *req).state == DecodeState::kOk);
+    CHECK_FALSE(req->GetMetadata("old").has_value());
+    CHECK_FALSE(req->GetMetadata("keep").has_value());
+    REQUIRE(req->GetMetadata("fresh").has_value());
+    CHECK(std::get<long long>(*req->GetMetadata("fresh")) == 2);
+    std::string stale_type;
+    std::string stale_content;
+    req->GetContent(stale_type, stale_content);
+    CHECK(stale_content.empty());
+
+    // 空 metadata（meta_len == 0）也清空旧 headers。
+    REQUIRE(DataProc::DecodeRequest(MakeMetaFrame("", {}), *req).state == DecodeState::kOk);
+    CHECK_FALSE(req->GetMetadata("fresh").has_value());
+    CHECK_FALSE(req->GetMetadataJson("fresh").has_value());
+
+    // 请求再编码时，前一次解码遗留的 status/reason 也不得被带出。
+    auto resp = Response::Acquire();
+    REQUIRE(DataProc::DecodeResponse(MakeMetaFrame(R"({"status":7,"reason":"r","x":1})", {}, MessageType::kResponse),
+                                     *resp)
+                .state == DecodeState::kOk);
+    {
+        StatusCode st = StatusCode::kNone;
+        std::string reason;
+        resp->GetResult(st, reason);
+        CHECK(static_cast<uint32_t>(st) == 7U);
+        CHECK(reason == "r");
+    }
+    CHECK_FALSE(resp->GetMetadata("status").has_value());
+    CHECK(resp->GetMetadataJson("x")->get<int64_t>() == 1);
+}
+
+TEST_CASE("codec: metadata fidelity - known field wrong type or out of range is invalid",
+          "[codec][metadata][fidelity]")
+{
+    using namespace tyke;
+    const std::vector<std::string> req_metas = {
+        R"({"module":123})",
+        R"({"module":null})",
+        R"({"route":true})",
+        R"({"msg_uuid":[]})",
+        R"({"async_uuid":{}})",
+        R"({"content_type":1.5})",
+        R"({"timestamp":0})",
+        R"({"timeout":-1})",
+        R"({"timeout":1.5})",
+        R"({"timeout":"100"})",
+        R"({"timeout":1e2})",
+        R"({"timeout":null})",
+        R"({"timeout":18446744073709551616})",
+    };
+    for (const auto &meta : req_metas)
+    {
+        INFO("request metadata: " << meta);
+        CHECK(RequestDecodeRejects(MakeMetaFrame(meta, {'a', 'b', 'c'})));
+    }
+    const std::vector<std::string> resp_metas = {
+        R"({"status":-1})",
+        R"({"status":4294967296})",
+        R"({"status":1.0})",
+        R"({"status":"0"})",
+        R"({"status":null})",
+        R"({"reason":123})",
+        R"({"reason":null})",
+    };
+    for (const auto &meta : resp_metas)
+    {
+        INFO("response metadata: " << meta);
+        CHECK(ResponseDecodeRejects(MakeMetaFrame(meta, {}, MessageType::kResponse)));
+    }
+    const std::vector<std::string> ok_metas = {
+        R"({"timeout":0,"status":0})",
+        R"({"timeout":18446744073709551615})",
+        R"({"status":4294967295})",
+        R"({"module":"","route":""})",
+        // JSON 整数字面量 -0 的数值为 0（§6.1/§6.3）：与 Go/Rust 一致按 0 接受。
+        R"({"timeout":-0})",
+        R"({"status":-0})",
+    };
+    for (const auto &meta : ok_metas)
+    {
+        INFO("response metadata should be accepted: " << meta);
+        auto resp = Response::Acquire();
+        CHECK(DataProc::DecodeResponse(MakeMetaFrame(meta, {}, MessageType::kResponse), *resp).state ==
+              DecodeState::kOk);
+    }
+    // 最大值字段读出精确值。
+    auto big = Response::Acquire();
+    REQUIRE(DataProc::DecodeResponse(
+                MakeMetaFrame(R"({"timeout":18446744073709551615,"status":4294967295})", {}, MessageType::kResponse),
+                *big)
+                .state == DecodeState::kOk);
+    CHECK(big->GetTimeout() == 18446744073709551615ULL);
+    {
+        StatusCode st = StatusCode::kNone;
+        std::string reason;
+        big->GetResult(st, reason);
+        CHECK(static_cast<uint32_t>(st) == 4294967295U);
+    }
+}
+
+TEST_CASE("codec: metadata fidelity - out-of-domain values are invalid whole frame",
+          "[codec][metadata][fidelity]")
+{
+    using namespace tyke;
+    const std::vector<std::string> metas = {
+        R"({"x":18446744073709551616})",
+        R"({"x":-9223372036854775809})",
+        R"({"x":1e400})",
+        R"({"x":-1e400})",
+        R"({"x":"\ud800"})",
+        R"({"x":"\udc00"})",
+        R"({"x":"\ud800\ud800"})",
+        R"({"x":"\udc00\ud800"})",
+        std::string("{\"") + "\xED\xA0\x80" + "\":1}", // 孤立代理项出现在键中（原始非法 UTF-8 字节 \xED\xA0\x80）
+        R"({"x":{"y":[1,2,18446744073709551616]}})",
+        "{\"x\":\"\xff\"}",      // 非法 UTF-8 字节
+        "\xEF\xBB\xBF{\"x\":1}", // UTF-8 BOM 不属于 JSON 空白
+        R"({"x":1}{)",
+        R"({"x":1} )x)",
+    };
+    for (const auto &meta : metas)
+    {
+        INFO("metadata: " << meta);
+        CHECK(RequestDecodeRejects(MakeMetaFrame(meta, {'z'})));
+        CHECK(ResponseDecodeRejects(MakeMetaFrame(meta, {}, MessageType::kResponse)));
+    }
+    // 合法的嵌套与转义值（作为对照）。
+    auto req = Request::Acquire();
+    const std::string ok =
+        "{\"x\":{\"y\":[1,-9223372036854775808,18446744073709551615,1.5,null,\"\\u00e9\\ud83d\\ude00\"]}}";
+    REQUIRE(DataProc::DecodeRequest(MakeMetaFrame(ok, {}), *req).state == DecodeState::kOk);
+    const auto x = req->GetMetadataJson("x");
+    REQUIRE(x.has_value());
+    CHECK(x->at("y")[0] == 1);
+    CHECK(x->at("y")[1].get<int64_t>() == (std::numeric_limits<int64_t>::min)());
+    CHECK(x->at("y")[2].get<uint64_t>() == 18446744073709551615ULL);
+    CHECK(x->at("y")[3].get<double>() == 1.5);
+    CHECK(x->at("y")[4].is_null());
+    CHECK(x->at("y")[5].get<std::string>() == "\xC3\xA9\xF0\x9F\x98\x80");
+}
+
+TEST_CASE("codec: metadata fidelity - encode failures classified as EncodeFailed or MessageTooLarge",
+          "[codec][metadata][fidelity]")
+{
+    using namespace tyke;
+    const auto encode_code = [](Request &req) -> std::optional<InternalErrorCode> {
+        std::vector<uint8_t> raw;
+        const auto status = DataProc::EncodeRequest(req, raw);
+        if (status.has_value())
+            return std::nullopt;
+        CHECK(raw.empty()); // 失败不得产生帧
+        return status.error().code();
+    };
+    const auto encode_resp_code = [](Response &resp) -> std::optional<InternalErrorCode> {
+        std::vector<uint8_t> raw;
+        const auto status = DataProc::EncodeResponse(resp, raw);
+        if (status.has_value())
+            return std::nullopt;
+        CHECK(raw.empty());
+        return status.error().code();
+    };
+
+    {
+        auto req = Request::Acquire();
+        req->AddMetadata("bad", JsonValue{std::numeric_limits<double>::quiet_NaN()});
+        CHECK(encode_code(*req) == InternalErrorCode::kEncodeFailed);
+    }
+    {
+        auto req = Request::Acquire();
+        req->AddMetadataJson("bad", nlohmann::json(std::numeric_limits<double>::infinity()));
+        CHECK(encode_code(*req) == InternalErrorCode::kEncodeFailed);
+    }
+    {
+        auto req = Request::Acquire();
+        req->AddMetadataJson("nested", nlohmann::json{{"a", nlohmann::json::array({1.0, -std::numeric_limits<double>::infinity()})}});
+        CHECK(encode_code(*req) == InternalErrorCode::kEncodeFailed);
+    }
+    {
+        auto req = Request::Acquire();
+        req->AddMetadata("utf8", JsonValue{std::string("\xff", 1)});
+        CHECK(encode_code(*req) == InternalErrorCode::kEncodeFailed);
+    }
+    {
+        auto req = Request::Acquire();
+        req->AddMetadataJson("\xff", nlohmann::json(1));
+        CHECK(encode_code(*req) == InternalErrorCode::kEncodeFailed);
+    }
+    {
+        auto req = Request::Acquire();
+        req->SetRoute(std::string("\xff", 1));
+        CHECK(encode_code(*req) == InternalErrorCode::kEncodeFailed);
+    }
+    {
+        auto resp = Response::Acquire();
+        resp->AddMetadata("bad", JsonValue{-std::numeric_limits<double>::infinity()});
+        CHECK(encode_resp_code(*resp) == InternalErrorCode::kEncodeFailed);
+    }
+    // 注：StatusCode 的底层类型是 uint32_t，越界状态码无法经公共类型表达；
+    // 线上越界 status 在解码侧判 invalid（见上一条用例）。
+    {
+        auto resp = Response::Acquire();
+        resp->SetResult(StatusCode::kFailure, std::string("\xc3", 1));
+        CHECK(encode_resp_code(*resp) == InternalErrorCode::kEncodeFailed);
+    }
+    // 超限：元数据 > 256 KiB、内容 > 1 MiB、整帧 > 1 MiB → MessageTooLarge(20)。
+    {
+        auto req = Request::Acquire();
+        req->AddMetadata("blob", JsonValue{std::string(kMaxMetadataLen, 'x')});
+        CHECK(encode_code(*req) == InternalErrorCode::kMessageTooLarge);
+    }
+    {
+        auto req = Request::Acquire();
+        req->SetContent(ContentType::kBinary, std::vector<uint8_t>(kMaxContentLen + 1, 0));
+        CHECK(encode_code(*req) == InternalErrorCode::kMessageTooLarge);
+    }
+    {
+        auto req = Request::Acquire();
+        req->SetContent(ContentType::kBinary, std::vector<uint8_t>(kMaxContentLen, 0));
+        CHECK(encode_code(*req) == InternalErrorCode::kMessageTooLarge); // 1 MiB 内容 + 28B 头 > 1 MiB
+    }
+}
+
+TEST_CASE("codec: metadata fidelity - response round-trip", "[codec][metadata][fidelity]")
+{
+    using namespace tyke;
+    const std::string meta =
+        "{\"module\":\"m\",\"status\":200,\"reason\":\"OK\",\"timeout\":50,"
+        "\"x-deep\":{\"list\":[{\"k\":[]},null]},\"x-big\":18446744073709551615,\"x\":\"\"}";
+    const auto src = MakeMetaFrame(meta, {0x00, 0x01}, MessageType::kResponse);
+    auto resp      = Response::Acquire();
+    const auto r   = DataProc::DecodeResponse(src, *resp);
+    REQUIRE(r.state == DecodeState::kOk);
+    CHECK(r.consumed == src.size());
+    {
+        StatusCode st = StatusCode::kNone;
+        std::string reason;
+        resp->GetResult(st, reason);
+        CHECK(static_cast<uint32_t>(st) == 200U);
+        CHECK(reason == "OK");
+    }
+
+    std::vector<uint8_t> raw;
+    REQUIRE(DataProc::EncodeResponse(*resp, raw).has_value());
+    auto dst = Response::Acquire();
+    REQUIRE(DataProc::DecodeResponse(raw, *dst).state == DecodeState::kOk);
+    for (const std::string key : {"x-deep", "x-big", "x"})
+    {
+        const auto a = resp->GetMetadataJson(key);
+        const auto b = dst->GetMetadataJson(key);
+        REQUIRE(a.has_value());
+        REQUIRE(b.has_value());
+        CHECK(SemEq(*a, *b));
+    }
+    const auto xbig = dst->GetMetadataJson("x-big");
+    REQUIRE(xbig.has_value());
+    CHECK(xbig->is_number_unsigned());
+    CHECK(xbig->get<uint64_t>() == 18446744073709551615ULL);
+    CHECK(dst->GetMetadataJson("x")->get<std::string>().empty());
+    {
+        StatusCode st = StatusCode::kNone;
+        std::string reason;
+        dst->GetResult(st, reason);
+        CHECK(static_cast<uint32_t>(st) == 200U);
+        CHECK(reason == "OK");
+    }
+}
+
+TEST_CASE("codec: metadata fidelity - legacy scalar API stays wire-stable", "[codec][metadata][fidelity]")
+{
+    using namespace tyke;
+    auto req = Request::Acquire();
+    req->SetModule("m").SetRoute("/r").SetTimeout(100).SetMsgUuid("u");
+    CHECK(req->AddMetadata("id", JsonValue{std::string("abc")}).has_value());
+    CHECK(req->AddMetadata("level", JsonValue{42}).has_value());
+    std::vector<uint8_t> raw;
+    REQUIRE(DataProc::EncodeRequest(*req, raw).has_value());
+    const auto m = FrameMetaJson(raw);
+    CHECK(m.size() == 9); // 7 known fields + 2 custom headers
+    CHECK(m.at("module") == "m");
+    CHECK(m.at("route") == "/r");
+    CHECK(m.at("timeout") == 100);
+    CHECK(m.at("msg_uuid") == "u");
+    CHECK(m.at("id") == "abc");
+    CHECK(m.at("level") == 42);
+    CHECK(m.at("level").is_number_integer());
+
+    auto dec = Request::Acquire();
+    REQUIRE(DataProc::DecodeRequest(raw, *dec).state == DecodeState::kOk);
+    const auto id = dec->GetMetadata("id");
+    REQUIRE(id.has_value());
+    CHECK(std::holds_alternative<std::string>(*id));
+    CHECK(std::get<std::string>(*id) == "abc");
+    const auto level = dec->GetMetadata("level");
+    REQUIRE(level.has_value());
+    CHECK(std::holds_alternative<long long>(*level));
+    CHECK(std::get<long long>(*level) == 42);
+    // 旧 getter 与 JSON getter 一致。
+    CHECK(dec->GetMetadataJson("id") == nlohmann::json("abc"));
+    CHECK(dec->GetMetadataJson("level") == nlohmann::json(42));
 }

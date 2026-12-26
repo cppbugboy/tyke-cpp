@@ -40,9 +40,12 @@ import sys
 # arch_guard.py 位于 <tyke-cpp>/tests/ 下；C++ 仓库根是它的上两级。
 # Go / Rust 实现是独立仓库，默认按"C++ 仓库的兄弟目录"定位，
 # 可用环境变量 TYKE_GO_DIR / TYKE_RUST_DIR 覆盖（例如放在别处时）。
-TYKE_CPP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TYKE_CPP = os.environ.get("TYKE_CPP_DIR",
+                         os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TYKE_GO = os.environ.get("TYKE_GO_DIR", os.path.join(os.path.dirname(TYKE_CPP), "tyke-go"))
 TYKE_RUST = os.environ.get("TYKE_RUST_DIR", os.path.join(os.path.dirname(TYKE_CPP), "tyke-rust"))
+PROTOCOL_MD = os.environ.get("TYKE_PROTOCOL_MD",
+                             os.path.join(os.path.dirname(TYKE_CPP), "PROTOCOL.md"))
 
 failures: list[str] = []
 
@@ -305,7 +308,7 @@ def check_status_code_parity() -> None:
 
 
 def check_message_type_parity() -> None:
-    """三语言 MessageType 的 0–12 逐项一致（分派与回包方向都依赖它）。"""
+    """三语言 MessageType 的 0–8 逐项一致，不定义其他成员。"""
     cpp_def = os.path.join(TYKE_CPP, "tyke", "include", "tyke", "common", "tyke_def.h")
     go_def = os.path.join(TYKE_GO, "common", "tyke_def.go")
     rust_def = os.path.join(TYKE_RUST, "crates", "common", "src", "lib.rs")
@@ -324,8 +327,8 @@ def check_message_type_parity() -> None:
     cpp_vals = [int(v) for _, v in re.findall(r"\b(k[A-Za-z0-9]+)\s*=\s*(\d+)", cpp_body.group(1))]
     go_vals = [int(v) for v in re.findall(r"\bMessageType[A-Za-z0-9]+\s+MessageType\s*=\s*(\d+)", go_text)]
     rust_vals = [v for _, v in rust_pairs]
-    if cpp_vals != list(range(13)):
-        fail(f"C++ MessageType 必须是 0..12，实际 {cpp_vals}")
+    if cpp_vals != list(range(9)):
+        fail(f"C++ MessageType 必须是 0..8，实际 {cpp_vals}")
     if go_vals != cpp_vals or rust_vals != cpp_vals:
         fail(f"MessageType 数值序列不一致：C++ {cpp_vals} vs Go {go_vals} vs Rust {rust_vals}")
 
@@ -465,7 +468,7 @@ def check_websocket_placeholders() -> None:
     umbrella = os.path.join(TYKE_CPP, "tyke", "include", "tyke", "tyke.h")
     with open(umbrella, encoding="utf-8", errors="replace") as f:
         text = f.read()
-    for header in ("tyke/core/metrics.h", "tyke/core/data_handler.h", "tyke/core/pubsub.h"):
+    for header in ("tyke/core/metrics.h", "tyke/core/data_handler.h"):
         if header not in text:
             fail(f"{rel(umbrella)}: 缺少 {header}")
 
@@ -527,7 +530,7 @@ def check_cpp_header_source_layout() -> None:
     cmake = os.path.join(tyke_dir, "CMakeLists.txt")
     with open(cmake, encoding="utf-8", errors="replace") as f:
         text = f.read()
-    for header in ("ipc_internal_platform.h", "ipc_dispatch_queue.h", "frame_pipeline.h"):
+    for header in ("ipc_internal_platform.h", "ipc_dispatch_queue.h", "ipc_budget.h", "frame_pipeline.h"):
         if f'PATTERN "{header}" EXCLUDE' not in text:
             fail(f"{rel(cmake)}: 私有头 {header} 必须在 install 规则里排除")
 
@@ -774,6 +777,396 @@ def check_go_transport_has_no_protocol_logic() -> None:
                         fail(f"{rel(path)}:{lineno}: 传输层不得出现协议解析 `{token}`"
                              f"（应通过 common.FrameConsumer 交给 protocol 层）")
 
+# ---------------------------------------------------------------------------
+# PROTOCOL.md 权威规范漂移检查（Item 1 / Item 2 验收入口）
+# ---------------------------------------------------------------------------
+
+# §10 映射中要求存在的稳定需求 ID（协议头、版本、消息、状态、内容、帧、分片、批量、限额、元数据、传输、默认值、版本分离、文档自身）。
+REQUIRED_PROTOCOL_IDS = (
+    "TYKE-PROTO-HDR-001",
+    "TYKE-PROTO-HDR-002",
+    "TYKE-PROTO-RES-001",
+    "TYKE-PROTO-VER-001",
+    "TYKE-PROTO-MSG-001",
+    "TYKE-PROTO-STA-001",
+    "TYKE-PROTO-CONTENT-001",
+    "TYKE-PROTO-FRAME-001",
+    "TYKE-PROTO-LIMIT-001",
+    "TYKE-PROTO-BATCH-001",
+    "TYKE-PROTO-FRAG-001",
+    "TYKE-PROTO-META-001",
+    "TYKE-PROTO-META-002",
+    "TYKE-PROTO-TRANSPORT-001",
+    "TYKE-PROTO-TRANSPORT-002",
+    "TYKE-PROTO-TRANSPORT-003",
+    "TYKE-PROTO-DEFAULTS-001",
+    "TYKE-PROTO-VERSION-001",
+    "TYKE-PROTO-DOC-001",
+    "TYKE-PROTO-ERR-001",
+)
+
+
+def _read(path: str) -> str:
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+def _protocol_text() -> str:
+    return _read(PROTOCOL_MD)
+
+
+def _proto_section(text: str, title: str) -> str:
+    """取 `## ... title` 到下一个 `## ` 之间的正文（标题按前缀匹配）。"""
+    m = re.search(rf"^##\s+[^\n]*{re.escape(title)}[^\n]*\n(.*?)(?=^##\s+|\Z)", text, re.M | re.S)
+    return m.group(1) if m else ""
+
+
+def _proto_status_table(text: str) -> dict[int, str]:
+    """解析 §3 状态码表：数值 -> 名称（中文名或标识符）。"""
+    sec = _proto_section(text, "状态码")
+    rows: dict[int, str] = {}
+    for line in sec.splitlines():
+        m = re.match(r"^\|\s*([^|]+)\|\s*(\d+)\s*\|", line)
+        if m:
+            name = m.group(1).strip()
+            if name in ("名称", "---") or name.startswith("-"):
+                continue
+            rows[int(m.group(2))] = name
+    return rows
+
+
+def _proto_retryable(text: str) -> set[int]:
+    """从 §3 可重试分类行提取可重试状态码集合（只取“为可重试”之前的部分）。"""
+    sec = _proto_section(text, "状态码")
+    for line in sec.splitlines():
+        if "可重试分类" in line and "为可重试" in line:
+            head = line.split("为可重试", 1)[0]
+            return {int(x) for x in re.findall(r"`(\d+)\s+[^`]+`", head)}
+    return set()
+
+
+def _proto_defaults_table(text: str) -> dict[str, str]:
+    """解析 §8 常量表的 常量名 -> 数值文本（去掉空白）。"""
+    sec = _proto_section(text, "默认常量")
+    rows: dict[str, str] = {}
+    for line in sec.splitlines():
+        if not line.startswith("|"):
+            continue
+        cols = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cols) < 2:
+            continue
+        if cols[0] in ("常量", "------------------") or cols[0].startswith("-"):
+            continue
+        rows[cols[0]] = cols[1]
+    return rows
+
+
+def _proto_messages(text: str) -> dict[int, str]:
+    sec = _proto_section(text, "消息类型")
+    rows: dict[int, str] = {}
+    for line in sec.splitlines():
+        m = re.match(r"^\|\s*([^|]+)\|\s*(\d+)\s*\|", line)
+        if m and m.group(1).strip() not in ("名称",):
+            rows[int(m.group(2))] = m.group(1).strip()
+    return rows
+
+
+def check_protocol_doc_location() -> None:
+    """权威规范必须位于仓库根 PROTOCOL.md，且三侧不得有副本；三侧 README 引用它。"""
+    if not os.path.isfile(PROTOCOL_MD):
+        fail(f"权威规范缺失：{PROTOCOL_MD}")
+        return
+    # 三侧目录里不得出现第二份 PROTOCOL*.md（vendor/target 除外）
+    for root in (TYKE_CPP, TYKE_GO, TYKE_RUST):
+        if not os.path.isdir(root):
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in ("vendor", "target", ".git", "out")]
+            for name in filenames:
+                if re.match(r"^PROTOCOL.*\.md$", name, re.I):
+                    fail(f"{rel(os.path.join(dirpath, name))}: 三侧目录内不得有协议规范副本（唯一权威在仓库根 PROTOCOL.md）")
+    for root, label in ((TYKE_CPP, "tyke-cpp"), (TYKE_GO, "tyke-go"), (TYKE_RUST, "tyke-rust")):
+        readme = os.path.join(root, "README.md")
+        if not os.path.isfile(readme):
+            fail(f"{label}: 缺少 README.md")
+            continue
+        text = _read(readme)
+        if "PROTOCOL.md" not in text:
+            fail(f"{rel(readme)}: README 必须链接/引用根目录 PROTOCOL.md")
+    # 头部表格禁止再出现旧的 0x0C 8 uint32[2] 错误布局
+    proto = _protocol_text()
+    if "0x0C    8" in proto or "uint32[2]" in proto.replace("`uint32[2]`", ""):
+        # 仅允许在变更日志/说明段落中以被标注的历史错误形式出现
+        for lineno, line in enumerate(proto.splitlines(), 1):
+            if re.search(r"0x0C\s+8|uint32\[2\]", line) and "误写" not in line and "早期版本" not in line:
+                fail(f"PROTOCOL.md:{lineno}: 仍残留旧的 reserved[2] 布局描述（应为 reserved[0..2] 三个 uint32）")
+    if "reserved[0..2]" not in proto and "reserved[0]" not in proto:
+        fail("PROTOCOL.md: 缺少 reserved[0] 版本字段说明")
+
+
+def check_protocol_doc_drift() -> None:
+    """PROTOCOL.md 与三侧代码常量/枚举逐项比对（版本、上限、状态码、消息类型、默认值）。"""
+    if not os.path.isfile(PROTOCOL_MD):
+        fail(f"无法读取权威规范：{PROTOCOL_MD}")
+        return
+    proto = _protocol_text()
+    cpp_def = _read(os.path.join(TYKE_CPP, "tyke", "include", "tyke", "common", "tyke_def.h"))
+    cpp_limits = _read(os.path.join(TYKE_CPP, "tyke", "include", "tyke", "common", "protocol_limits.h"))
+    cpp_ipc = _read(os.path.join(TYKE_CPP, "tyke", "include", "tyke", "ipc", "ipc_def.h")) if os.path.isfile(
+        os.path.join(TYKE_CPP, "tyke", "include", "tyke", "ipc", "ipc_def.h")) else ""
+    go_def = _read(os.path.join(TYKE_GO, "common", "tyke_def.go"))
+    go_limits = _read(os.path.join(TYKE_GO, "common", "protocol_limits.go"))
+    rust_common = _read(os.path.join(TYKE_RUST, "crates", "common", "src", "lib.rs"))
+    rust_frame = _read(os.path.join(TYKE_RUST, "crates", "protocol", "src", "frame.rs"))
+    rust_frag = _read(os.path.join(TYKE_RUST, "crates", "protocol", "src", "fragment.rs"))
+
+    def cpp_val(pattern_source: str, name: str) -> int | None:
+        m = re.search(rf"\b{name}\s*=\s*([0-9\s*+()/]+);", pattern_source)
+        return eval_int_expr(m.group(1)) if m else None
+
+    def go_val(name: str) -> int | None:
+        m = re.search(rf"^[ \t]*{name}[ \t]*=[ \t]*([0-9][0-9 \t*+()/]*?)[ \t]*$", go_limits + go_def, re.M)
+        return eval_int_expr(m.group(1)) if m else None
+
+    def rust_val(name: str) -> int | None:
+        m = re.search(rf"pub\s+const\s+{name}\s*:\s*\w+\s*=\s*([0-9\s*+()/]+);", rust_common)
+        return eval_int_expr(m.group(1)) if m else None
+
+    # --- 协议版本：文档 §8 "当前协议版本" 与三侧常量一致 ---
+    defaults = _proto_defaults_table(proto)
+    if not defaults:
+        fail("PROTOCOL.md: 无法解析 §8 默认常量表")
+    else:
+        ver_cell = defaults.get("当前协议版本", "")
+        m = re.search(r"(\d+)", ver_cell)
+        doc_ver = int(m.group(1)) if m else None
+        versions = {
+            "C++": cpp_val(cpp_def + cpp_limits, "kProtocolVersion"),
+            "Go": go_val("ProtocolVersion"),
+            "Rust": rust_val("PROTOCOL_VERSION"),
+        }
+        if doc_ver is None:
+            fail("PROTOCOL.md §8: 缺少/无法解析 当前协议版本")
+        for impl, val in versions.items():
+            if val is None:
+                fail(f"无法读取 {impl} 协议版本常量")
+            elif val != doc_ver:
+                fail(f"协议版本漂移：PROTOCOL.md={doc_ver} vs {impl}={val}")
+        # 状态码 VersionMismatch 必须存在且数值为 10（文档 §3、三侧枚举）
+        status_rows = _proto_status_table(proto)
+        vm = [code for code, name in status_rows.items() if "版本不兼容" in name]
+        if vm != [10]:
+            fail(f"PROTOCOL.md §3: 版本不兼容状态码应为 10，实际 {vm}")
+        for impl, text, ident in (
+            ("C++", cpp_def, r"kVersionMismatch\s*=\s*10"),
+            ("Go", go_def, r"StatusVersionMismatch\s+StatusCode\s*=\s*10"),
+            ("Rust", rust_common, r"VersionIncompatible\s*=\s*10"),
+        ):
+            if not re.search(ident, text):
+                fail(f"{impl}: 缺少/错误 VersionMismatch/VersionIncompatible=10 定义")
+
+    # --- §8 常量表逐项数值 vs 三侧代码（仅比对可解析的数值项） ---
+    def doc_int(label: str) -> int | None:
+        cell = defaults.get(label, "")
+        # 允许 "5000 毫秒" / "256 KiB（262144 字节）" / "1024 条" / "64 字符（仅...）"
+        m = re.search(r"（(\d+)\s*字节）", cell)
+        if m:
+            return int(m.group(1))
+        m = re.search(r"(\d+)", cell)
+        return int(m.group(1)) if m else None
+
+    const_rows = [
+        ("默认请求超时", "kDefaultTimeoutMs", "DefaultTimeoutMs", "DEFAULT_TIMEOUT_MS"),
+        ("默认缓冲区大小", "kDefaultBufferSize", "DefaultBufferSize", None),
+        ("协议头部大小", "kProtocolHeaderSize", "ProtocolHeaderSize", "PROTOCOL_HEADER_SIZE"),
+        ("当前协议版本", "kProtocolVersion", "ProtocolVersion", "PROTOCOL_VERSION"),
+        ("元数据长度上限", "kProtocolMaxMetadataLen", "MaxMetadataLen", "MAX_METADATA_LEN"),
+        ("内容长度上限", "kProtocolMaxContentLen", "MaxContentLen", "MAX_CONTENT_LEN"),
+        ("单帧载荷上限", "kProtocolMaxFramePayloadLen", "MaxFramePayloadLen", "MAX_FRAME_PAYLOAD_LEN"),
+        ("重组后逻辑消息上限", "kProtocolMaxMessageLen", "MaxMessageLen", "MAX_MESSAGE_LEN"),
+        ("分片块大小", "kProtocolFragmentChunkSize", "FragmentChunkSize", "FRAGMENT_CHUNK_SIZE"),
+        ("批量帧子消息上限", "kProtocolMaxBatchCount", "MaxBatchCount", "MAX_BATCH_COUNT"),
+    ]
+    for label, cpp_name, go_name, rust_name in const_rows:
+        want = doc_int(label)
+        if want is None:
+            fail(f"PROTOCOL.md §8: 无法解析常量 {label}")
+            continue
+        c = cpp_val(cpp_def + cpp_limits, cpp_name)
+        g = go_val(go_name)
+        r = rust_val(rust_name) if rust_name else None
+        if c is None:
+            fail(f"无法读取 C++ 常量 {cpp_name}（文档 {label}={want}）")
+        elif c != want:
+            fail(f"PROTOCOL.md 漂移：{label} 文档={want} vs C++ {cpp_name}={c}")
+        if g is None:
+            fail(f"无法读取 Go 常量 {go_name}（文档 {label}={want}）")
+        elif g != want:
+            fail(f"PROTOCOL.md 漂移：{label} 文档={want} vs Go {go_name}={g}")
+        if rust_name:
+            if r is None:
+                fail(f"无法读取 Rust 常量 {rust_name}（文档 {label}={want}）")
+            elif r != want:
+                fail(f"PROTOCOL.md 漂移：{label} 文档={want} vs Rust {rust_name}={r}")
+
+    # --- §3 状态码表 vs 三侧枚举 ---
+    doc_status = _proto_status_table(proto)
+    cpp_enum = re.search(r"enum\s+class\s+StatusCode[^{]*\{(.*?)\}", cpp_def, re.S)
+    cpp_status = {int(v): n for n, v in re.findall(r"\b(k[A-Za-z0-9]+)\s*=\s*(\d+)", cpp_enum.group(1))} if cpp_enum else {}
+    rust_status = {v: n for n, v in (rust_enum_pairs(rust_common, "StatusCode") or [])}
+    go_status = {int(v): n for n, v in re.findall(r"\b(Status[A-Za-z0-9]+)\s+StatusCode\s*=\s*(\d+)", go_def)}
+    for impl, got in (("C++", cpp_status), ("Go", go_status), ("Rust", rust_status)):
+        if set(got) != set(doc_status):
+            fail(f"PROTOCOL.md §3 状态码集合与 {impl} 不一致：文档 {sorted(doc_status)} vs {impl} {sorted(got)}")
+    # 文档可重试集合 vs Rust is_retryable（三侧由已有 parity 检查约束）
+    doc_retry = _proto_retryable(proto)
+    if doc_retry != {3, 8, 11}:
+        fail(f"PROTOCOL.md §3: 可重试集合解析为 {sorted(doc_retry)}，期望 {{3, 8, 11}}")
+    m_retry = re.search(r"matches!\(self,\s*([^)]+)\)", rust_common)
+    if m_retry:
+        rust_retry = {int(x) for x in re.findall(r"StatusCode::[A-Za-z]+\s*=>\s*(\d+)", rust_common)}
+        # fallback: 若 matches 写的是成员名而不是数值，则按 rust 状态码表解析
+        if not rust_retry:
+            members = set(re.findall(r"StatusCode::([A-Za-z0-9_]+)", m_retry.group(1)))
+            by_name = {n: v for v, n in rust_status.items()}
+            rust_retry = {by_name[n] for n in members if n in by_name}
+        if rust_retry and rust_retry != doc_retry:
+            fail(f"PROTOCOL.md §3 可重试集合 {sorted(doc_retry)} vs Rust is_retryable {sorted(rust_retry)}")
+
+    # --- §2 消息类型表 vs 三侧 ---
+    doc_msgs = _proto_messages(proto)
+    cpp_msg_enum = re.search(r"enum\s+class\s+MessageType[^{]*\{(.*?)\}", cpp_def, re.S)
+    cpp_msgs = {int(v) for _, v in re.findall(r"\b(k[A-Za-z0-9]+)\s*=\s*(\d+)", cpp_msg_enum.group(1))} if cpp_msg_enum else set()
+    go_msgs = {int(v) for v in re.findall(r"\bMessageType[A-Za-z0-9]+\s+MessageType\s*=\s*(\d+)", go_def)}
+    rust_msgs = {v for _, v in (rust_enum_pairs(rust_common, "MessageType") or [])}
+    for impl, got in (("C++", cpp_msgs), ("Go", go_msgs), ("Rust", rust_msgs)):
+        if got != set(doc_msgs):
+            fail(f"PROTOCOL.md §2 消息类型集合与 {impl} 不一致：文档 {sorted(doc_msgs)} vs {impl} {sorted(got)}")
+
+    # --- 帧类型常量 vs 文档 §5 ---
+    frame_doc_types = set()
+    sec5 = _proto_section(proto, "帧格式")
+    for m in re.finditer(r"\|\s*(数据帧|分片帧|批量帧)\s*\|\s*(0x[0-9A-Fa-f]+)", sec5):
+        frame_doc_types.add(int(m.group(2), 16))
+    rust_frame_types = set()
+    for m in re.finditer(r"pub\s+const\s+FRAME_TYPE_[A-Z]+\s*:\s*u8\s*=\s*(0x[0-9A-Fa-f]+)", rust_frame):
+        rust_frame_types.add(int(m.group(1), 16))
+    if rust_frame_types and frame_doc_types and rust_frame_types != frame_doc_types:
+        fail(f"PROTOCOL.md §5 帧类型 {sorted(frame_doc_types)} vs Rust FRAME_TYPE_* {sorted(rust_frame_types)}")
+    if "FRAGMENT_HEADER_SIZE" in rust_frag and not re.search(r"FRAGMENT_HEADER_SIZE\s*:\s*usize\s*=\s*8", rust_frag):
+        fail("Rust fragment.rs: FRAGMENT_HEADER_SIZE 应为 8")
+    # 文档头部 28B 与 reserved 三个 uint32 的说明
+    if "reserved[0]" not in proto or "reserved[2]" not in proto:
+        fail("PROTOCOL.md §1: 头部说明必须覆盖 reserved[0]（版本）到 reserved[2]")
+    # 文档里不应再出现 "两侧实现"/"两个实现" 之类的旧措辞（本行之外）
+    for lineno, line in enumerate(proto.splitlines(), 1):
+        if ("两侧实现必须一致" in line) or ("两个实现与本文档同步修改" in line):
+            fail(f"PROTOCOL.md:{lineno}: 仍使用旧的两侧实现措辞（三侧同步）")
+
+
+def check_protocol_case_coverage() -> None:
+    """§10 需求 ID 与 wire/cases.json 一一映射：所有 ID 存在、每条用例有合法 ID、无未映射 ID。"""
+    if not os.path.isfile(PROTOCOL_MD):
+        fail(f"无法读取权威规范：{PROTOCOL_MD}")
+        return
+    proto = _protocol_text()
+    sec10 = _proto_section(proto, "可执行需求 ID")
+    mapped_ids = set(re.findall(r"TYKE-PROTO-[A-Z]+-\d+", sec10))
+    if not mapped_ids:
+        fail("PROTOCOL.md §10: 未找到需求 ID 映射表")
+        return
+    missing_required = [i for i in REQUIRED_PROTOCOL_IDS if i not in mapped_ids]
+    if missing_required:
+        fail(f"PROTOCOL.md §10: 缺少稳定需求 ID：{', '.join(missing_required)}")
+    cases_path = os.path.join(TYKE_CPP, "tests", "wire", "cases.json")
+    if not os.path.isfile(cases_path):
+        fail(f"缺少 wire 用例：{cases_path}")
+        return
+    import json
+    try:
+        doc = json.loads(_read(cases_path))
+    except Exception as exc:
+        fail(f"wire/cases.json 解析失败：{exc}")
+        return
+    cases = doc.get("cases", [])
+    case_ids = set()
+    names = set()
+    for case in cases:
+        name = case.get("name", "<unnamed>")
+        if name in names:
+            fail(f"wire/cases.json: 用例名重复 {name}")
+        names.add(name)
+        req = case.get("requirement")
+        if not isinstance(req, str) or not req.startswith("TYKE-PROTO-"):
+            fail(f"wire/cases.json: 用例 {name} 缺少合法 requirement（TYKE-PROTO-*）")
+            continue
+        case_ids.add(req)
+        if req not in mapped_ids:
+            fail(f"wire/cases.json: 用例 {name} 的 requirement {req} 不在 PROTOCOL.md §10 映射表中")
+        if not isinstance(case.get("expect"), dict):
+            fail(f"wire/cases.json: 用例 {name} 的 expect 必须为对象（严格模式禁止 null）")
+    # 每个映射 ID 至少有一条 wire 用例或 arch 检查/语言测试标记覆盖；纯静态 ID 在 §10 中写明验收项
+    wire_expected_ids = {
+        "TYKE-PROTO-HDR-001", "TYKE-PROTO-HDR-002", "TYKE-PROTO-RES-001", "TYKE-PROTO-VER-001",
+        "TYKE-PROTO-MSG-001", "TYKE-PROTO-CONTENT-001", "TYKE-PROTO-META-001",
+        "TYKE-PROTO-META-002",
+        "TYKE-PROTO-LIMIT-001", "TYKE-PROTO-ERR-001",
+    }
+    missing_cases = sorted(wire_expected_ids - case_ids)
+    if missing_cases:
+        fail(f"wire/cases.json: 缺少需求 ID 对应的可执行用例：{', '.join(missing_cases)}")
+    # §10 表格里的每个 ID 必须在正文/用例中可追踪（已由 mapped_ids 保证）
+    # 文档 §10 不能漏掉正文出现的任何 TYKE-PROTO-* ID
+    body_ids = set(re.findall(r"TYKE-PROTO-[A-Z]+-\d+", proto)) - mapped_ids
+    # 正文里出现的 ID 必须都在映射表（允许变更日志历史提及除外）
+    for lineno, line in enumerate(proto.splitlines(), 1):
+        if "变更日志" in line:
+            continue
+        for rid in re.findall(r"TYKE-PROTO-[A-Z]+-\d+", line):
+            if rid not in mapped_ids and "v1.5" not in line:
+                fail(f"PROTOCOL.md:{lineno}: 需求 ID {rid} 未出现在 §10 映射表")
+
+    # 语义/往返用例（encode/decode/re-encode）与解码对拍解耦，但同样受需求 ID 与命名唯一性约束。
+    semantic_path = os.path.join(TYKE_CPP, "tests", "wire", "semantic_cases.json")
+    if os.path.isfile(semantic_path):
+        try:
+            semantic_doc = json.loads(_read(semantic_path))
+        except Exception as exc:
+            fail(f"wire/semantic_cases.json 解析失败：{exc}")
+            return
+        semantic_cases = semantic_doc.get("cases", [])
+        if not isinstance(semantic_cases, list) or not semantic_cases:
+            fail("wire/semantic_cases.json: cases 必须为非空数组")
+            return
+        seen = set()
+        covered = set()
+        for case in semantic_cases:
+            name = case.get("name", "<unnamed>")
+            if name in seen:
+                fail(f"wire/semantic_cases.json: 用例名重复 {name}")
+            seen.add(name)
+            req = case.get("requirement")
+            if not isinstance(req, str) or not req.startswith("TYKE-PROTO-"):
+                fail(f"wire/semantic_cases.json: 用例 {name} 缺少合法 requirement（TYKE-PROTO-*）")
+                continue
+            covered.add(req)
+            if req not in mapped_ids:
+                fail(f"wire/semantic_cases.json: 用例 {name} 的 requirement {req} 不在 PROTOCOL.md §10 映射表中")
+            if not isinstance(case.get("expect"), dict):
+                fail(f"wire/semantic_cases.json: 用例 {name} 的 expect 必须为对象")
+            if case.get("kind") not in ("roundtrip", "reject"):
+                fail(f"wire/semantic_cases.json: 用例 {name} 的 kind 必须为 roundtrip 或 reject")
+            if not isinstance(case.get("hex"), str) or not case.get("hex"):
+                fail(f"wire/semantic_cases.json: 用例 {name} 缺少 hex")
+        if "TYKE-PROTO-META-002" not in covered:
+            fail("wire/semantic_cases.json: 缺少 TYKE-PROTO-META-002 用例")
+        # 互为收发方必须覆盖三对方向（cpp/go/rust 两两）
+        dirs = {tuple(sorted(c.get("pair", []))) for c in semantic_cases if isinstance(c.get("pair"), list)}
+        for a, b in (("cpp", "go"), ("cpp", "rust"), ("go", "rust")):
+            if (a, b) not in dirs:
+                fail(f"wire/semantic_cases.json: 缺少 {a} ↔ {b} 收发方向用例")
+
+
 CHECKS = [
     ("C++ 头文件依赖方向", check_cpp_include_direction),
     ("C++ 实现依赖方向", check_cpp_src_direction),
@@ -801,6 +1194,9 @@ CHECKS = [
     ("Rust 传输层无协议逻辑", check_rust_transport_has_no_protocol_logic),
     ("Rust 单进程单业务线程池", check_rust_single_global_pool),
     ("Rust unsafe 仅在平台后端", check_rust_unsafe_contained),
+    ("协议版本与文档权威位置", check_protocol_doc_location),
+    ("协议文档与实现漂移", check_protocol_doc_drift),
+    ("协议需求 ID 与 wire 用例覆盖", check_protocol_case_coverage),
 ]
 
 

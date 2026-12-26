@@ -13,6 +13,11 @@ cmake_minimum_required(VERSION 3.16)
 # 使用契约"，会随导出目标一起传播给使用方；后者只对当前构建生效。
 find_package(Threads REQUIRED)
 
+# GNUInstallDirs 必须在目标定义之前引入：target_include_directories 的
+# INSTALL_INTERFACE、install() 与 pkg-config 生成都引用它的变量，三处必须
+# 来自同一组 CMAKE_INSTALL_INCLUDEDIR / CMAKE_INSTALL_LIBDIR。
+include(GNUInstallDirs)
+
 # R5 重构：显式源文件列表（不用 GLOB_RECURSE——新增文件不触发重新配置），
 # 平台相关源文件按 CMAKE_SYSTEM_NAME 条件编译，强制平台隔离。
 set(TYKE_CORE_SOURCES
@@ -29,7 +34,6 @@ set(TYKE_CORE_SOURCES
         src/tyke/core/framework.cpp
         src/tyke/core/log_config.cpp
         src/tyke/core/metrics.cpp
-        src/tyke/core/pubsub.cpp
         src/tyke/core/request.cpp
         src/tyke/core/request_metadata.cpp
         src/tyke/core/request_stub.cpp
@@ -40,6 +44,7 @@ set(TYKE_CORE_SOURCES
         src/tyke/ipc/connection_pool_factory.cpp
         src/tyke/ipc/ipc_client.cpp
         src/tyke/ipc/ipc_transport_hook.cpp
+        src/tyke/ipc/ipc_budget.cpp
         src/tyke/protocol/frame.cpp
         src/tyke/protocol/frame_consumer.cpp
         src/tyke/ipc/ipc_server.cpp
@@ -50,10 +55,16 @@ if (WIN32)
     list(APPEND TYKE_CORE_SOURCES
             src/tyke/ipc/ipc_platform_win.cpp
             src/tyke/ipc/ipc_platform_win_afunix.cpp)
-elseif (UNIX)
+elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # ipc_platform_linux.cpp 是 Linux epoll + 抽象命名空间套接字实现，只在
+    # Linux 上成立；其它 POSIX 系统（macOS/BSD）没有 epoll/eventfd，不能
+    # 复用该源文件。有意支持的平台目前是 Windows 与 Linux，新平台需要新增
+    # 独立后端（例如 kqueue）后再在这里显式列出。
     list(APPEND TYKE_CORE_SOURCES src/tyke/ipc/ipc_platform_linux.cpp)
 else ()
-    message(FATAL_ERROR "Unsupported platform for tyke IPC")
+    message(FATAL_ERROR
+            "Unsupported platform for tyke IPC: ${CMAKE_SYSTEM_NAME}. "
+            "Supported platforms: Windows (AF_UNIX / named pipe), Linux (epoll).")
 endif ()
 
 # 内部头（ipc_internal_platform.h / ipc_dispatch_queue.h 在 include/tyke/ipc/，
@@ -89,7 +100,7 @@ function (tyke_configure_target target_name lib_type)
     target_include_directories(${target_name}
             PUBLIC
             $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-            $<INSTALL_INTERFACE:include>
+            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
             # 公开头文件（log_def.h / metadata_base.h / tyke_def.h）需要 spdlog、
             # nlohmann 的头文件，使用方必须能看到它们。
             $<BUILD_INTERFACE:${TYKE_THIRD_PARTY_INCLUDE_DIR}>
@@ -166,7 +177,9 @@ function (tyke_configure_target target_name lib_type)
     # 共享库导出为空表（使用方链接期 "undefined symbol"）。
     set_target_properties(${target_name} PROPERTIES
             VERSION ${PROJECT_VERSION}
-            SOVERSION 1
+            # 2.0.0：公开 API 与元数据布局变化，导出类 ABI 变更，
+            # SOVERSION 由 2 升到 3（见 docs/PROTOCOL-SDK-VERSIONS.md）。
+            SOVERSION 3
             POSITION_INDEPENDENT_CODE ON
             CXX_STANDARD 17
             CXX_STANDARD_REQUIRED ON
@@ -197,7 +210,19 @@ if (BUILD_BOTH_LIBS)
             ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib/shared"
             OUTPUT_NAME tyke
     )
-    # 双库模式下以静态库作为 tyke::tyke 的默认形态（多数使用方要静态库）。
+    if (WIN32)
+        # Windows 的静态库与共享库导入库都是 .lib 且安装进同一个 libdir，
+        # 两者同名会互相覆盖（或安装时冲突）。双库模式给它们不冲突的文件名：
+        #   tyke_static.lib / tyke_shared.dll + tyke_shared.lib
+        # 单库模式（BUILD_SHARED_LIBS=ON/OFF 之一）仍保持 tyke.lib / tyke.dll，
+        # 旧使用方不受影响。
+        set_target_properties(tyke_static PROPERTIES OUTPUT_NAME tyke_static)
+        set_target_properties(tyke_shared PROPERTIES OUTPUT_NAME tyke_shared)
+    endif ()
+    # 双库模式的稳定 target 名：tyke::tyke_static / tyke::tyke_shared；同时
+    # 保留 tyke::tyke 指向静态库（兼容旧的单 target 用法）。
+    add_library(tyke::tyke_static ALIAS tyke_static)
+    add_library(tyke::tyke_shared ALIAS tyke_shared)
     add_library(tyke::tyke ALIAS tyke_static)
     add_library(tyke ALIAS tyke_static)
 elseif (BUILD_SHARED_LIBS)
@@ -220,8 +245,6 @@ else ()
     )
     add_library(tyke::tyke ALIAS tyke)
 endif ()
-
-include(GNUInstallDirs)
 
 if (BUILD_BOTH_LIBS)
     install(TARGETS tyke_static tyke_shared
@@ -246,6 +269,7 @@ install(DIRECTORY include/
         FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"
         PATTERN "ipc_internal_platform.h" EXCLUDE
         PATTERN "ipc_dispatch_queue.h" EXCLUDE
+        PATTERN "ipc_budget.h" EXCLUDE
         PATTERN "frame_pipeline.h" EXCLUDE
 )
 
@@ -305,6 +329,38 @@ install(FILES
 set(TYKE_PC_LIBS_PRIVATE "")
 if (NOT MSVC)
     set(TYKE_PC_LIBS_PRIVATE "-pthread")
+endif ()
+
+# pkg-config 描述文件必须可随安装前缀整体迁移：前缀改为相对 ${pcfiledir}
+# 计算（安装目录固定为 <libdir>/pkgconfig），libdir/includedir 沿用同一组
+# GNUInstallDirs 变量；若用户把相应目录配成绝对路径则原样使用。
+# 用假想前缀求 <prefix>/<libdir>/pkgconfig 到 <prefix> 的相对层数，避免
+# 依赖 CMAKE_INSTALL_PREFIX 或把绝对路径拼到 ${prefix} 后面。
+set(_tyke_pc_fake_prefix "/__tyke_install_prefix__")
+file(RELATIVE_PATH TYKE_PC_PREFIX_REL
+        "${_tyke_pc_fake_prefix}/${CMAKE_INSTALL_LIBDIR}/pkgconfig"
+        "${_tyke_pc_fake_prefix}")
+string(REGEX REPLACE "/$" "" TYKE_PC_PREFIX_REL "${TYKE_PC_PREFIX_REL}")
+if (TYKE_PC_PREFIX_REL STREQUAL "")
+    set(TYKE_PC_PREFIX "\${pcfiledir}")
+else ()
+    set(TYKE_PC_PREFIX "\${pcfiledir}/${TYKE_PC_PREFIX_REL}")
+endif ()
+if (IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
+    set(TYKE_PC_LIBDIR "${CMAKE_INSTALL_LIBDIR}")
+else ()
+    set(TYKE_PC_LIBDIR "\${prefix}/${CMAKE_INSTALL_LIBDIR}")
+endif ()
+if (IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
+    set(TYKE_PC_INCLUDEDIR "${CMAKE_INSTALL_INCLUDEDIR}")
+else ()
+    set(TYKE_PC_INCLUDEDIR "\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}")
+endif ()
+# 双库模式在 Windows 下同时安装 tyke_static.lib 与 tyke_shared.lib，pkg-config
+# 的 -ltyke 无法区分；显式选择共享库。其它平台静态/共享同名，不需要区分。
+set(TYKE_PC_LIB_NAME tyke)
+if (WIN32 AND BUILD_BOTH_LIBS)
+    set(TYKE_PC_LIB_NAME tyke_shared)
 endif ()
 configure_file(
         "${CMAKE_CURRENT_SOURCE_DIR}/cmake/tyke.pc.in"

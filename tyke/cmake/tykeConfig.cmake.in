@@ -26,9 +26,13 @@ find_dependency(Threads)
 
 include("${CMAKE_CURRENT_LIST_DIR}/tykeTargets.cmake")
 
-# 兼容写法：老代码里可能直接写 tyke::tyke_static / tyke::tyke_shared。
+# 双库模式导出 tyke::tyke_static 与 tyke::tyke_shared 两个 target；保留
+# tyke::tyke 指向静态库，兼容只认单 target 名的既有调用方。CMake 3.16 不
+# 支持给非 GLOBAL 的 IMPORTED target 建 ALIAS，因此用 INTERFACE IMPORTED
+# 转发，消费方用法不变。
 if(TARGET tyke::tyke_static AND NOT TARGET tyke::tyke)
-    add_library(tyke::tyke ALIAS tyke::tyke_static)
+    add_library(tyke::tyke INTERFACE IMPORTED)
+    set_target_properties(tyke::tyke PROPERTIES INTERFACE_LINK_LIBRARIES "tyke::tyke_static")
 endif()
 
 set(tyke_FOUND TRUE)

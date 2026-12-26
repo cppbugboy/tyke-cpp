@@ -2,11 +2,13 @@
   "_doc": [
     "tyke 三方（C++/Go/Rust）字节级对拍用例。",
     "expect 为 null 表示『只要求三方结论一致，不预设期望』——用于发现未知分歧。",
-    "由 tests/wire_driver.py 驱动；新增用例请同时考虑正例/负例/边界三类。"
+    "由 tests/wire_driver.py 驱动；新增用例请同时考虑正例/负例/边界三类。",
+    "每条用例带 requirement 字段，指向根目录 PROTOCOL.md §10 的稳定需求 ID；严格模式要求全部用例有期望值且三侧 runner 齐全。"
   ],
   "cases": [
     {
       "name": "ok_basic",
+      "requirement": "TYKE-PROTO-HDR-001",
       "kind": "bytes",
       "hex": "54594b4501000000010000000000000000000000110000000a0000007b226d6f64756c65223a2264656d6f227d68656c6c6f2074796b65",
       "expect": {
@@ -19,6 +21,7 @@
     },
     {
       "name": "ok_empty_meta_and_content",
+      "requirement": "TYKE-PROTO-META-001",
       "kind": "bytes",
       "hex": "54594b45010000000100000000000000000000000000000000000000",
       "expect": {
@@ -31,6 +34,7 @@
     },
     {
       "name": "ok_meta_empty_object",
+      "requirement": "TYKE-PROTO-META-001",
       "kind": "bytes",
       "hex": "54594b450200000001000000000000000000000002000000000000007b7d",
       "expect": {
@@ -41,6 +45,7 @@
     },
     {
       "name": "ok_unicode_meta",
+      "requirement": "TYKE-PROTO-META-001",
       "kind": "bytes",
       "hex": "54594b450100000001000000000000000000000014000000000000007b226e6f7465223a22e4b8ade696873c263e227d",
       "expect": {
@@ -52,6 +57,7 @@
     },
     {
       "name": "ok_nested_meta",
+      "requirement": "TYKE-PROTO-META-001",
       "kind": "bytes",
       "hex": "54594b45010000000100000000000000000000001d000000000000007b22782d637573746f6d223a7b2261223a312c2262223a747275657d7d",
       "expect": {
@@ -62,6 +68,7 @@
     },
     {
       "name": "ok_null_and_bool",
+      "requirement": "TYKE-PROTO-META-001",
       "kind": "bytes",
       "hex": "54594b450300000001000000000000000000000016000000000000007b226e696c223a6e756c6c2c2262223a66616c73657d",
       "expect": {
@@ -71,6 +78,7 @@
     },
     {
       "name": "ok_trailing_garbage",
+      "requirement": "TYKE-PROTO-META-001",
       "kind": "bytes",
       "hex": "54594b4501000000010000000000000000000000110000000a0000007b226d6f64756c65223a2264656d6f227d68656c6c6f2074796b6565787472612d62797465732d6166746572",
       "expect": {
@@ -81,6 +89,7 @@
     },
     {
       "name": "ok_reserved_nonzero",
+      "requirement": "TYKE-PROTO-RES-001",
       "kind": "bytes",
       "hex": "54594b450100000001000000efbeadde07000000110000000a0000007b226d6f64756c65223a2264656d6f227d68656c6c6f2074796b65",
       "expect": {
@@ -91,6 +100,7 @@
     },
     {
       "name": "ok_unknown_msg_type_99",
+      "requirement": "TYKE-PROTO-MSG-001",
       "kind": "bytes",
       "hex": "54594b456300000001000000000000000000000002000000000000007b7d",
       "expect": {
@@ -102,6 +112,7 @@
     },
     {
       "name": "bad_magic",
+      "requirement": "TYKE-PROTO-HDR-002",
       "kind": "bytes",
       "hex": "584b455401000000010000000000000000000000110000000a0000007b226d6f64756c65223a2264656d6f227d68656c6c6f2074796b65",
       "expect": {
@@ -112,6 +123,7 @@
     },
     {
       "name": "bad_version_0_full_body",
+      "requirement": "TYKE-PROTO-VER-001",
       "kind": "bytes",
       "hex": "54594b4501000000000000000000000000000000110000000a0000007b226d6f64756c65223a2264656d6f227d68656c6c6f2074796b65",
       "expect": {
@@ -122,6 +134,7 @@
     },
     {
       "name": "bad_version_0_truncated_header_only",
+      "requirement": "TYKE-PROTO-VER-001",
       "kind": "bytes",
       "hex": "54594b4501000000000000000000000000000000110000000a000000",
       "expect": {
@@ -132,6 +145,7 @@
     },
     {
       "name": "bad_version_7_full_body",
+      "requirement": "TYKE-PROTO-VER-001",
       "kind": "bytes",
       "hex": "54594b4501000000070000000000000000000000110000000a0000007b226d6f64756c65223a2264656d6f227d68656c6c6f2074796b65",
       "expect": {
@@ -142,6 +156,7 @@
     },
     {
       "name": "meta_len_over_limit",
+      "requirement": "TYKE-PROTO-LIMIT-001",
       "kind": "bytes",
       "hex": "54594b45010000000100000000000000000000000100040000000000",
       "expect": {
@@ -151,6 +166,7 @@
     },
     {
       "name": "content_len_over_limit",
+      "requirement": "TYKE-PROTO-LIMIT-001",
       "kind": "bytes",
       "hex": "54594b45010000000100000000000000000000000000000001001000",
       "expect": {
@@ -159,7 +175,85 @@
       }
     },
     {
+      "name": "total_len_over_limit_header_only",
+      "requirement": "TYKE-PROTO-LIMIT-001",
+      "kind": "bytes",
+      "hex": "54594b450100000001000000000000000000000000000400e5ff0b00",
+      "expect": {
+        "outcome": "invalid",
+        "discard": 28
+      },
+      "note": "metadata=256KiB、content=786405，各自在字段上限内但 28+meta+content=1MiB+1：总长越界确定无效，只丢 28B 头（不得误报 incomplete 死等）"
+    },
+    {
+      "name": "total_len_over_limit_truncated_body",
+      "requirement": "TYKE-PROTO-LIMIT-001",
+      "kind": "bytes",
+      "hex": "54594b450100000001000000000000000000000000000400e5ff0b0000000000000000000000",
+      "expect": {
+        "outcome": "invalid",
+        "discard": 28
+      },
+      "note": "同一越界头后面只带了 10 字节：总长检查先于完整性检查，仍 invalid discard 28"
+    },
+    {
+      "name": "conlen_at_max_but_total_over_limit",
+      "requirement": "TYKE-PROTO-LIMIT-001",
+      "kind": "bytes",
+      "hex": "54594b45010000000100000000000000000000000000000000001000",
+      "expect": {
+        "outcome": "invalid",
+        "discard": 28
+      },
+      "note": "content 恰为 1MiB 仍在字段上限内，但 28+0+1MiB 超过逻辑消息上限 1MiB"
+    },
+    {
+      "name": "meta_and_content_at_max_total_over_limit",
+      "requirement": "TYKE-PROTO-LIMIT-001",
+      "kind": "bytes",
+      "hex": "54594b45010000000100000000000000000000000000040000001000",
+      "expect": {
+        "outcome": "invalid",
+        "discard": 28
+      },
+      "note": "两项都在各自字段上限且 32 位相加不会溢出（256KiB+1MiB=1.25MiB），按总长上限拒绝"
+    },
+    {
+      "name": "total_len_exact_header_only_incomplete",
+      "requirement": "TYKE-PROTO-LIMIT-001",
+      "kind": "bytes",
+      "hex": "54594b450100000001000000000000000000000000000400e4ff0b00",
+      "expect": {
+        "outcome": "incomplete",
+        "discard": 0
+      },
+      "note": "metadata=256KiB、content=786404，总长恰为 1MiB：长度合法但体不完整 → incomplete，不得丢弃"
+    },
+    {
+      "name": "err_bad_magic_header_only",
+      "requirement": "TYKE-PROTO-ERR-001",
+      "kind": "bytes",
+      "hex": "584b455401000000010000000000000000000000110000000a000000",
+      "expect": {
+        "outcome": "invalid",
+        "discard": 28
+      },
+      "note": "确定失败与不完整区分：魔数错时即使声明体 27 字节未到，也必须 invalid 丢 28B，不得报 incomplete"
+    },
+    {
+      "name": "err_partial_body_with_bad_meta_prefix_is_incomplete",
+      "requirement": "TYKE-PROTO-ERR-001",
+      "kind": "bytes",
+      "hex": "54594b45010000000100000000000000000000000900000000000000fffe",
+      "expect": {
+        "outcome": "incomplete",
+        "discard": 0
+      },
+      "note": "不完整输入不得误判为确定失败：声明 meta=9、实际只到 2 字节非法 UTF-8，完整性检查优先 → incomplete 丢 0；补齐后才按 §5.1 第 6 步 invalid"
+    },
+    {
       "name": "short_empty",
+      "requirement": "TYKE-PROTO-HDR-001",
       "kind": "bytes",
       "hex": "",
       "expect": {
@@ -169,6 +263,7 @@
     },
     {
       "name": "short_27_bytes",
+      "requirement": "TYKE-PROTO-HDR-001",
       "kind": "bytes",
       "hex": "54594b4501000000010000000000000000000000110000000a0000",
       "expect": {
@@ -178,6 +273,7 @@
     },
     {
       "name": "body_truncated",
+      "requirement": "TYKE-PROTO-HDR-001",
       "kind": "bytes",
       "hex": "54594b4501000000010000000000000000000000110000000a0000007b226d6f64756c65223a2264",
       "expect": {
@@ -188,6 +284,7 @@
     },
     {
       "name": "meta_not_json",
+      "requirement": "TYKE-PROTO-META-001",
       "kind": "bytes",
       "hex": "54594b4501000000010000000000000000000000040000000000000023232323",
       "expect": {
@@ -198,6 +295,7 @@
     },
     {
       "name": "meta_not_object",
+      "requirement": "TYKE-PROTO-META-001",
       "kind": "bytes",
       "hex": "54594b450100000001000000000000000000000005000000000000005b312c325d",
       "expect": {
@@ -208,6 +306,7 @@
     },
     {
       "name": "meta_invalid_utf8",
+      "requirement": "TYKE-PROTO-META-001",
       "kind": "bytes",
       "hex": "54594b450100000001000000000000000000000009000000000000007b2261223a22ff227d",
       "expect": {
@@ -218,6 +317,7 @@
     },
     {
       "name": "content_empty_meta_present",
+      "requirement": "TYKE-PROTO-HDR-001",
       "kind": "bytes",
       "hex": "54594b450100000001000000000000000000000007000000000000007b2261223a317d",
       "expect": {
@@ -228,6 +328,7 @@
     },
     {
       "name": "ok_binary_content_invalid_utf8",
+      "requirement": "TYKE-PROTO-CONTENT-001",
       "kind": "bytes",
       "hex": "54594b4501000000010000000000000000000000070000000a0000007b2261223a317dfffe008062696e617279",
       "expect": {
@@ -239,6 +340,7 @@
     },
     {
       "name": "meta_invalid_utf8_in_key",
+      "requirement": "TYKE-PROTO-CONTENT-001",
       "kind": "bytes",
       "hex": "54594b450100000001000000000000000000000007000000000000007b22ff223a317d",
       "expect": {
@@ -246,6 +348,119 @@
         "discard": 35
       },
       "note": "非法 UTF-8 出现在键名上，同样必须拒收"
+    },
+    {
+      "name": "ok_meta_nested_unicode",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "bytes",
+      "hex": "54594b45010000000100000000000000000000004a000000000000007b22782d637573746f6d223a7b2261223a5b312c6e756c6c2c225c75346532645c7536353837225d7d2c2273223a225c75303065395c75643833645c7564653030222c2265223a22227d",
+      "expect": {
+        "outcome": "ok",
+        "consumed": 102,
+        "msg_type": 1,
+        "metadata_len": 74,
+        "metadata_fnv": "0xf0b7798ebb60a40e",
+        "content_len": 0,
+        "content_fnv": "0xcbf29ce484222325"
+      },
+      "note": "嵌套对象/数组、显式 null、空字符串、Unicode 转义与代理对、空值均须结构化保留"
+    },
+    {
+      "name": "ok_meta_big_int",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "bytes",
+      "hex": "54594b45010000000100000000000000000000005b000000000000007b226d6f64756c65223a226d222c22626967223a393030373139393235343734303939332c226d6178223a31383434363734343037333730393535313631352c226d696e223a2d393232333337323033363835343737353830387d",
+      "expect": {
+        "outcome": "ok",
+        "consumed": 119,
+        "msg_type": 1,
+        "metadata_len": 91,
+        "metadata_fnv": "0xa599208a81c7e6f9",
+        "content_len": 0,
+        "content_fnv": "0xcbf29ce484222325"
+      },
+      "note": "超过 2^53 但在 int64/uint64 范围内的整数必须精确（不得经 float64 近似）"
+    },
+    {
+      "name": "ok_meta_null_missing",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "bytes",
+      "hex": "54594b45010000000100000000000000000000002b000000000000007b2278223a6e756c6c2c22617272223a5b5d2c22656d707479223a22222c226d6f64756c65223a226d227d",
+      "expect": {
+        "outcome": "ok",
+        "consumed": 71,
+        "msg_type": 1,
+        "metadata_len": 43,
+        "metadata_fnv": "0x9ca8b3e029eb0957",
+        "content_len": 0,
+        "content_fnv": "0xcbf29ce484222325"
+      },
+      "note": "显式 null、空数组、空字符串与缺失键区分；null 不得丢失"
+    },
+    {
+      "name": "meta_lone_surrogate",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "bytes",
+      "hex": "54594b45010000000100000000000000000000000e000000000000007b2278223a225c7564383030227d",
+      "expect": {
+        "outcome": "invalid",
+        "discard": 42
+      },
+      "note": "孤立代理项不可表示 → 三方均 invalid 并丢整帧（Go 不得替换为 U+FFFD）"
+    },
+    {
+      "name": "meta_overflow_int",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "bytes",
+      "hex": "54594b45010000000100000000000000000000001a000000000000007b226e223a31383434363734343037333730393535313631367d",
+      "expect": {
+        "outcome": "invalid",
+        "discard": 54
+      },
+      "note": "超出 uint64 范围的整数不在协议支持域 → invalid"
+    },
+    {
+      "name": "meta_known_wrong_type",
+      "requirement": "TYKE-PROTO-META-002",
+      "kind": "bytes",
+      "hex": "54594b45010000000100000000000000000000000e000000000000007b226d6f64756c65223a3132337d",
+      "expect": {
+        "outcome": "invalid",
+        "discard": 42
+      },
+      "note": "已知业务字段类型不符 → invalid（不得静默取默认值）"
+    },
+    {
+      "name": "ok_msg_type_8_future_response",
+      "requirement": "TYKE-PROTO-MSG-001",
+      "kind": "bytes",
+      "hex": "54594b450800000001000000000000000000000058000000000000007b226d6f64756c65223a226d222c22726f757465223a222f72222c226d73675f75756964223a22752d38222c226173796e635f75756964223a22612d38222c22737461747573223a312c22726561736f6e223a226f6b227d",
+      "expect": {
+        "outcome": "ok",
+        "consumed": 116,
+        "msg_type": 8,
+        "metadata_len": 88,
+        "metadata_fnv": "0xca0bb7c11804f322",
+        "content_len": 0,
+        "content_fnv": "0xcbf29ce484222325"
+      },
+      "note": "编号 8（Future 响应）保持原有解析行为"
+    },
+    {
+      "name": "ok_unknown_msg_type_13",
+      "requirement": "TYKE-PROTO-MSG-001",
+      "kind": "bytes",
+      "hex": "54594b450d00000001000000000000000000000002000000000000007b7d",
+      "expect": {
+        "outcome": "ok",
+        "consumed": 30,
+        "msg_type": 13,
+        "metadata_len": 2,
+        "metadata_fnv": "0x08f44b07b5901a25",
+        "content_len": 0,
+        "content_fnv": "0xcbf29ce484222325"
+      },
+      "note": "未定义编号 13：协议解码继续容忍，由业务层拒绝"
     }
   ]
 }

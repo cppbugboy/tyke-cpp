@@ -1,6 +1,6 @@
 /**
  * @file main.cpp
- * @brief 完整功能客户端示例：四种发送方式 + 发布/订阅 + 异步响应接收。
+ * @brief 完整功能客户端示例：四种发送方式 + 异步响应接收。
  *
  * ============================================================================
  * 这个示例想说明什么
@@ -13,7 +13,6 @@
  *      callback  发送后注册回调，响应到达时在框架线程里执行
  *      future    发送后拿到 std::future，由调用方决定何时等待
  * 3. 请求超时的两种表现（客户端超时 vs 服务端回 kTimeout）。
- * 4. 发布/订阅：订阅 → 发布 → 退订，事件在本地按 topic 分发。
  *
  * ============================================================================
  * 运行方式
@@ -21,7 +20,7 @@
  *   终端 A： tyke_server -addr tyke_demo_server
  *   终端 B： tyke_client -addr tyke_demo_server -listener tyke_demo_client all
  *
- * 也可以只跑某一项：`tyke_client <sync|json|missing|timeout|async|callback|future|pubsub>`
+ * 也可以只跑某一项：`tyke_client <sync|json|missing|timeout|async|callback|future>`
  */
 
 #include <chrono>
@@ -40,9 +39,6 @@ namespace
 {
     constexpr const char *kDefaultAddr     = "tyke_demo_server";
     constexpr const char *kDefaultListener = "tyke_demo_client";
-
-    /// 发布/订阅演示使用的主题（与 Go 示例保持一致，便于跨语言对照）。
-    constexpr const char *kDemoTopic = "/demo/orders";
 
     /// 统一把响应打成一行，方便对比不同发送方式拿到的结果是否一致。
     void PrintResponse(const char *label, const Response &response)
@@ -258,48 +254,6 @@ namespace
         PrintResponse("future", future->get());
     }
 
-    // ========================================================================
-    // 8. 发布/订阅
-    // ========================================================================
-    //
-    // 订阅时声明的 listener 是**事件投递地址**，不是发起订阅的那条连接。
-    // 服务端发布时会向该地址的监听者推送 kEvent，由本地事件处理器接收。
-    void DemoPubSub(const std::string &addr, const std::string &listener)
-    {
-        std::printf("\n---------- 8. 发布/订阅 ----------\n");
-        const std::string topic = kDemoTopic;
-
-        auto request = Request::Acquire();
-        Response ack;
-
-        if (const auto subscribed = request->Subscribe(addr, listener, topic, ack); !subscribed)
-        {
-            std::printf("[pubsub] subscribe failed: %s\n", subscribed.error().message().c_str());
-            return;
-        }
-        std::printf("[pubsub] subscribed topic=%s\n", topic.c_str());
-
-        // 发布是即发即弃：服务端广播给该 topic 的所有订阅者。
-        const std::string body = R"({"order":1})";
-        if (const auto published = request->PublishContent(
-                addr, topic, ContentType::kJson,
-                std::vector<uint8_t>(body.begin(), body.end()));
-            !published)
-        {
-            std::printf("[pubsub] publish failed: %s\n", published.error().message().c_str());
-        }
-        std::printf("[pubsub] published\n");
-
-        // 事件是异步投递的，留一点时间让本地事件处理器打印出来（仅示例需要）。
-        std::this_thread::sleep_for(milliseconds(500));
-
-        if (const auto unsubscribed = request->Unsubscribe(addr, listener, topic, ack); !unsubscribed)
-        {
-            std::printf("[pubsub] unsubscribe failed: %s\n", unsubscribed.error().message().c_str());
-            return;
-        }
-        std::printf("[pubsub] unsubscribed\n");
-    }
 } // namespace
 
 int main(int const argc, char **argv)
@@ -310,7 +264,7 @@ int main(int const argc, char **argv)
     const std::string mode     = args.Positional("all");
 
     // ========================================================================
-    // 客户端也要起服务端：异步响应/事件都投递到 listener 地址
+    // 客户端也要起服务端：异步响应投递到 listener 地址
     // ========================================================================
     auto &framework = App();
     FrameworkOptions options;
@@ -323,18 +277,6 @@ int main(int const argc, char **argv)
         std::fprintf(stderr, "client start failed: %s\n", started.error().message().c_str());
         return 1;
     }
-
-    // 事件处理器：按 topic 注册的优先，全局处理器兜底。
-    data_handler::SetGlobalEventHandler(
-        [](const std::string &topic, const std::vector<uint8_t> &content) {
-            std::printf("[event:global] topic=%s size=%zu\n", topic.c_str(), content.size());
-        });
-    data_handler::SubscribeEventHandler(
-        kDemoTopic,
-        [](const std::string &topic, const std::vector<uint8_t> &content) {
-            std::printf("[event:topic] topic=%s body=%s\n", topic.c_str(),
-                        std::string(content.begin(), content.end()).c_str());
-        });
 
     // 响应路由器：即发即弃的 kResponseAsync 会按路由分发到这里。
     Framework::GetResponseRouter().GetRoot()->AddSubGroup("/api")->AddSubGroup("/demo")->AddRouteHandler(
@@ -381,19 +323,15 @@ int main(int const argc, char **argv)
     {
         DemoFuture(addr, listener);
     }
-    if (all || mode == "pubsub")
-    {
-        DemoPubSub(addr, listener);
-    }
     if (!all && mode != "sync" && mode != "json" && mode != "missing" && mode != "timeout" &&
-        mode != "async" && mode != "callback" && mode != "future" && mode != "pubsub")
+        mode != "async" && mode != "callback" && mode != "future")
     {
         std::fprintf(stderr, "unknown mode: %s\n", mode.c_str());
         (void) framework.Shutdown();
         return 2;
     }
 
-    // 给异步投递（事件/即发即弃响应）留一点打印时间，然后正常关闭。
+    // 给异步投递（即发即弃响应）留一点打印时间，然后正常关闭。
     std::this_thread::sleep_for(milliseconds(500));
     (void) framework.Shutdown();
     std::printf("\nclient done\n");

@@ -145,6 +145,7 @@ namespace tyke::protocol
         outcome.got_message = pipeline.got_message;
         outcome.failed      = pipeline.failed;
         outcome.error       = pipeline.error;
+        outcome.messages    = std::move(pipeline.messages);
         return outcome;
     }
 } // namespace tyke::protocol

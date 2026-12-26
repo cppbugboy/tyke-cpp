@@ -129,6 +129,8 @@ namespace tyke::protocol::detail
         /// @brief 是否遇到协议错误；true 时 error 给出原因。
         bool failed = false;
         std::string error;
+        /// @brief 按到达顺序列出的每条逻辑消息（批量帧的子消息逐条列出；空消息表现为空向量）。
+        std::vector<std::vector<uint8_t>> messages;
     };
 
     /// @param raw_buf 尚未解析的原始字节（半帧会保留，跨调用有效）。
@@ -157,6 +159,7 @@ namespace tyke::protocol::detail
             {
                 outcome.got_message = true;
                 plain_buf.insert(plain_buf.end(), payload.begin(), payload.end());
+                outcome.messages.push_back(payload);
             }
             else if (type == frame::kMsgDataFragment)
             {
@@ -172,6 +175,7 @@ namespace tyke::protocol::detail
                     const auto whole = reassembler.TakeMessage();
                     plain_buf.insert(plain_buf.end(), whole.begin(), whole.end());
                     outcome.got_message = true;
+                    outcome.messages.push_back(whole);
                 }
             }
             else if (type == frame::kMsgBatch)
@@ -187,8 +191,9 @@ namespace tyke::protocol::detail
                 for (const auto &sub : sub_msgs)
                 {
                     plain_buf.insert(plain_buf.end(), sub.begin(), sub.end());
+                    outcome.got_message = true;
+                    outcome.messages.push_back(sub);
                 }
-                outcome.got_message = true;
             }
             else
             {

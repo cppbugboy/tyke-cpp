@@ -104,23 +104,19 @@ namespace tyke
         /** @brief 设置二进制内容。 */
         Response &SetContent(const ContentType &content_type, const std::vector<uint8_t> &response_content);
 
-        /**
-         * @brief 只设置内容类型，不携带内容。
-         *
-         * 与 `SendAsyncWithContent()` 配合使用（发布订阅扇出）：内容由
-         * 调用方在发送时直接提供，避免先复制进 Response 再复制进帧。
-         */
-        Response &SetContentType(const ContentType &content_type);
-
         /** @brief 设置字符串内容。 */
         Response &SetContent(const ContentType &content_type, const std::string &content);
         /** @brief 获取字符串内容。 */
         void GetContent(std::string &content_type, std::string &content) const;
 
-        /** @brief 添加自定义元数据键值对。 */
+        /** @brief 添加自定义元数据键值对（既有标量接口）。 */
         std::optional<bool> AddMetadata(std::string_view key, const JsonValue &value);
-        /** @brief 获取自定义元数据值。 */
+        /** @brief 获取自定义元数据值（既有标量接口；非标量返回 nullopt）。 */
         [[nodiscard]] std::optional<JsonValue> GetMetadata(std::string_view key) const;
+        /** @brief 添加任意 JSON 元数据值（嵌套对象/数组/null/精确整数，不字符串化）。 */
+        std::optional<bool> AddMetadataJson(std::string_view key, const nlohmann::json &value);
+        /** @brief 获取任意 JSON 元数据值（保留原始结构）。 */
+        [[nodiscard]] std::optional<nlohmann::json> GetMetadataJson(std::string_view key) const;
 
         /** @brief 设置响应状态码和原因。 */
         Response &SetResult(StatusCode status, std::string_view reason);
@@ -141,11 +137,6 @@ namespace tyke
         /** @brief 获取超时时间（毫秒）。 */
         [[nodiscard]] uint64_t GetTimeout() const;
 
-        /** @brief 设置发布/订阅主题名。 */
-        Response &SetTopic(std::string_view topic);
-        /** @brief 获取发布/订阅主题名。 */
-        [[nodiscard]] const std::string &GetTopic() const;
-
         /** @brief 设置发送数据回调。 */
         Response &SetSendDataHandler(const SendDataHandler &send_data_handler);
         /** @brief 设置目标客户端ID。 */
@@ -156,16 +147,6 @@ namespace tyke
         /** @brief 异步发送响应。 */
         [[nodiscard]] BoolResult SendAsync();
 
-        /**
-         * @brief 异步发送响应，内容由外部缓冲提供。
-         *
-         * 语义与 `SendAsync()` 相同（同样只能发送一次），但编码时直接使用
-         * `content`，不经过 Response::content_。适用于"同一份内容、不同
-         * 元数据"的扇出发送（发布订阅），每帧只做一次内容拷贝。
-         *
-         * @param content 作为帧内容写入的字节缓冲，调用期间必须有效。
-         */
-        [[nodiscard]] BoolResult SendAsyncWithContent(const std::vector<uint8_t> &content);
         /** @brief 检查响应是否已发送。 */
         [[nodiscard]] bool IsSent() const;
 

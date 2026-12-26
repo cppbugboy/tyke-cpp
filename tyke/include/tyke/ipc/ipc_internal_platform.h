@@ -229,6 +229,28 @@ namespace tyke
         {
             return false;
         }
+
+        /**
+         * @brief 设置某条连接是否豁免跨连接预算（服务端级与进程级），仍受每连接限额约束。
+         *
+         * 默认返回 false（"该后端不支持此能力"）；三个内置后端均实现它。
+         */
+        virtual bool SetConnectionExempt(ClientId id, bool exempt)
+        {
+            (void) id;
+            (void) exempt;
+            return false;
+        }
+
+        /**
+         * @brief 读取本服务端实例的跨连接预算快照（待派发 + 待写）。
+         *
+         * 默认返回全零快照（"该后端不支持此能力"）；三个内置后端均实现它。
+         */
+        [[nodiscard]] virtual ServerBudgetSnapshot GetBudgetSnapshot() const
+        {
+            return ServerBudgetSnapshot{};
+        }
     };
 
     /**

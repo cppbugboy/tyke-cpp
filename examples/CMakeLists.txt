@@ -2,7 +2,7 @@
 # tyke-cpp 示例
 #
 # 每个示例对应一个子目录，程序通过命令行参数选择运行模式：
-#   server / client                    完整功能（Framework + 路由 + 过滤器 + pubsub）
+#   server / client                    完整功能（Framework + 路由 + 过滤器）
 #   echo_server / echo_client          ipc 层回显（长连接 / 短连接 / 大消息）
 #   batch_server / batch_client        批量帧
 #   pingpong_client                    同一连接上的保序校验

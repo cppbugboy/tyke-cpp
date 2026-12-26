@@ -9,7 +9,7 @@
  * 没有任何测试盯着"唯一入口"时，同构的两份实现很容易只删掉其中一份。
  *
  * 覆盖：
- *   - 单例身份（`Background()` / 全局线程池 / 全局时间轮 / 路由 / pubsub）
+ *   - 单例身份（`Background()` / 全局线程池 / 全局时间轮 / 路由）
  *   - `Context` 只有 `ContextFactory` 一个创建入口
  *   - 分层依赖方向（低层不得引用高层）
  *   - 两平台 `ServerOptions` 字段集合一致
@@ -32,7 +32,6 @@
 #include "tyke/component/timing_wheel.h"
 #include "tyke/core/context_factory.h"
 #include "tyke/core/framework.h"
-#include "tyke/core/pubsub.h"
 #include "tyke/ipc/ipc_server.h"
 #include "tyke/core/request.h"
 #include "tyke/core/request_router.h"
@@ -68,10 +67,6 @@ TEST_CASE("arch: global thread pool and timing wheel are process-wide singletons
     auto &wheel1 = GetGlobalTimingWheel();
     auto &wheel2 = GetGlobalTimingWheel();
     CHECK(&wheel1 == &wheel2);
-
-    auto &pubsub1 = pubsub::GetGlobalPubSub();
-    auto &pubsub2 = pubsub::GetGlobalPubSub();
-    CHECK(&pubsub1 == &pubsub2);
 
     auto &req_router1 = GetGlobalRequestRouter();
     auto &req_router2 = GetGlobalRequestRouter();
@@ -450,35 +445,6 @@ TEST_CASE("arch: Request and Response are always pool-acquired", "[arch][pool]")
 
     (void) first_req;
     (void) first_resp;
-}
-
-// =========================================================================
-// pubsub 的快照语义是架构级别的约定
-// =========================================================================
-
-TEST_CASE("arch: pubsub hands out immutable snapshots, never live references",
-          "[arch][pubsub]")
-{
-    auto &ps                            = pubsub::GetGlobalPubSub();
-    const std::string topic             = "arch/topic";
-    const pubsub::SubscriberOwner owner = 424242;
-
-    REQUIRE(ps.Subscribe(topic, "arch/one", owner));
-
-    // SubscribersOf 返回的是 shared_ptr<const SubscriberSet>：
-    // - const 保证调用方改不了它；
-    // - shared_ptr 保证遍历期间不会因并发订阅而失效。
-    const auto snapshot = ps.SubscribersOf(topic);
-    REQUIRE(snapshot != nullptr);
-    CHECK(snapshot->count("arch/one") == 1);
-
-    REQUIRE(ps.Subscribe(topic, "arch/two", owner));
-    // 旧快照不变（写时复制）
-    CHECK(snapshot->size() == 1);
-    // 新快照能看到两条
-    CHECK(ps.SubscribersOf(topic)->size() == 2);
-
-    ps.UnsubscribeAll(owner);
 }
 
 TEST_CASE("arch: cancellation cascades through a ValueContext", "[arch][context][value]")

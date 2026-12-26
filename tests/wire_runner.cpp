@@ -6,9 +6,10 @@
  *
  * ```
  * wire_runner decode --hex <HEX>
+ * wire_runner semantic --hex <HEX>
  * ```
  *
- * 输出单行 JSON：
+ * `decode` 输出单行 JSON：
  *
  * ```
  * {"outcome":"ok","consumed":47,"discard":0,"msg_type":1,
@@ -21,7 +22,22 @@
  * 指纹（FNV-1a 64）按 PROTOCOL.md 的布局对**输入原始切片**计算，
  * 不做重新序列化——否则会把 Go 的 JSON 转义/浮点格式差异混进来。
  *
+ * `semantic`（PROTOCOL.md §6）：按线协议头 `msg_type` 选择方向（5–8 为
+ * Response，其余为 Request），用真实解码器解码、经 Request/Response 业务对象
+ * 再经真实编码器编码，输出单行 JSON：
+ *
+ * ```
+ * {"outcome":"ok","msg_type":1,"consumed":47,"discard":0,"reencoded_hex":"…"}
+ * {"outcome":"encode_failed","msg_type":1,"consumed":47,"discard":0,
+ *  "encode_error_code":18,"encode_error_reason":"…"}
+ * {"outcome":"invalid","msg_type":1,"consumed":0,"discard":47,"reason":"…"}
+ * {"outcome":"incomplete","msg_type":0,"consumed":0,"discard":0}
+ * ```
+ *
  * 退出码：0 正常；2 用法错误；3 hex 非法。
+ *
+ * stdout 只输出结果 JSON（启动时关闭 spdlog 日志，且 `reason` 字符串把非 ASCII
+ * 原始字节转义为 `\u00XX`），与 Go/Rust runner 的 stdout 契约一致。
  */
 
 #include <cstdint>
@@ -30,8 +46,11 @@
 #include <string>
 #include <vector>
 
+#include <spdlog/spdlog.h>
+
 #include "tyke/core/data_proc.h"
 #include "tyke/core/request.h"
+#include "tyke/core/response.h"
 
 namespace
 {
@@ -125,6 +144,15 @@ namespace
                         std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
                         out += buf;
                     }
+                    else if (static_cast<unsigned char>(c) >= 0x80)
+                    {
+                        // 错误消息可能夹带原始字节（如非法 UTF-8 的输入片段），
+                        // 按字节转义成 \u00XX，保证 stdout 上的 JSON 始终是合法 UTF-8。
+                        char buf[8];
+                        std::snprintf(buf, sizeof(buf), "\\u%04x",
+                                      static_cast<unsigned>(static_cast<unsigned char>(c)));
+                        out += buf;
+                    }
                     else
                     {
                         out += c;
@@ -135,13 +163,74 @@ namespace
         out += "\"";
         return out;
     }
+    std::string HexEncode(const std::vector<uint8_t> &data)
+    {
+        static const char kDigits[] = "0123456789abcdef";
+        std::string out(data.size() * 2, '0');
+        for (size_t i = 0; i < data.size(); ++i)
+        {
+            out[2 * i]     = kDigits[data[i] >> 4];
+            out[2 * i + 1] = kDigits[data[i] & 0x0F];
+        }
+        return out;
+    }
+
+    /// 语义/往返模式（PROTOCOL.md §6）：解码 → Request/Response 业务对象 → 再编码。
+    int RunSemantic(const std::vector<uint8_t> &bytes)
+    {
+        const uint32_t wire_type = bytes.size() >= kHeaderSize ? LeU32(bytes, 4) : 0;
+        const bool is_response   = wire_type >= 5 && wire_type <= 8;
+
+        tyke::Request request;
+        tyke::Response response;
+        const tyke::DecodeResult result = is_response ? tyke::DataProc::DecodeResponse(bytes, response)
+                                                      : tyke::DataProc::DecodeRequest(bytes, request);
+
+        using tyke::DecodeState;
+        if (result.state == DecodeState::kIncomplete)
+        {
+            std::printf("{\"outcome\":\"incomplete\",\"msg_type\":%u,\"consumed\":0,\"discard\":0}\n",
+                        wire_type);
+            return 0;
+        }
+        if (result.state == DecodeState::kInvalid)
+        {
+            std::printf("{\"outcome\":\"invalid\",\"msg_type\":%u,\"consumed\":0,\"discard\":%u,"
+                        "\"reason\":%s}\n",
+                        wire_type, result.consumed, JsonEscape(result.message).c_str());
+            return 0;
+        }
+
+        std::vector<uint8_t> out;
+        const tyke::Status status = is_response ? tyke::DataProc::EncodeResponse(response, out)
+                                                : tyke::DataProc::EncodeRequest(request, out);
+        if (!status)
+        {
+            std::printf("{\"outcome\":\"encode_failed\",\"msg_type\":%u,\"consumed\":%u,"
+                        "\"discard\":0,\"encode_error_code\":%u,\"encode_error_reason\":%s}\n",
+                        wire_type, result.consumed, static_cast<unsigned>(status.error().code()),
+                        JsonEscape(status.error().message()).c_str());
+            return 0;
+        }
+        const std::string hex = HexEncode(out);
+        std::printf("{\"outcome\":\"ok\",\"msg_type\":%u,\"consumed\":%u,\"discard\":0,"
+                    "\"reencoded_hex\":\"%s\"}\n",
+                    wire_type, result.consumed, hex.c_str());
+        return 0;
+    }
 } // namespace
 
 int main(int argc, char **argv)
 {
-    if (argc < 4 || std::strcmp(argv[1], "decode") != 0 || std::strcmp(argv[2], "--hex") != 0)
+    // stdout 是机器可读的 JSON 契约（Go/Rust runner 同样只写 JSON）：关闭 tyke 默认
+    // 日志，避免 DataProc 的 LOG_ERROR 行与 JSON 交错，也避免 Windows 上 spdlog
+    // （WriteFile 直写句柄）与 printf（CRT 缓冲）之间的刷出顺序竞争。
+    spdlog::set_level(spdlog::level::off);
+    const bool is_decode   = argc >= 4 && std::strcmp(argv[1], "decode") == 0;
+    const bool is_semantic = argc >= 4 && std::strcmp(argv[1], "semantic") == 0;
+    if ((!is_decode && !is_semantic) || std::strcmp(argv[2], "--hex") != 0)
     {
-        std::fprintf(stderr, "usage: wire_runner decode --hex <HEX>\n");
+        std::fprintf(stderr, "usage: wire_runner <decode|semantic> --hex <HEX>\n");
         return 2;
     }
 
@@ -150,6 +239,11 @@ int main(int argc, char **argv)
     {
         std::fprintf(stderr, "invalid hex\n");
         return 3;
+    }
+
+    if (is_semantic)
+    {
+        return RunSemantic(bytes);
     }
 
     tyke::Request request;

@@ -2,8 +2,8 @@
  * @file core_test.cpp
  *
  * 这一层的 bug 大多是"语义漂移"而不是崩溃：断开后 future 永不返回、
- * 断连后订阅残留、日志劫持宿主、超时静默失效。因此断言必须落在
- * **可观测的状态**上（PendingCount、SubscriberCount、logger 指针）。
+ * 断连后 stub 残留、日志劫持宿主、超时静默失效。因此断言必须落在
+ * **可观测的状态**上（PendingCount、logger 指针）。
  */
 
 #include <atomic>
@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <fstream>
 #include <future>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -35,7 +36,6 @@
 #include "tyke/core/data_proc.h"
 #include "tyke/core/log_config.h"
 #include "tyke/core/metrics.h"
-#include "tyke/core/pubsub.h"
 #include "tyke/core/request.h"
 #include "tyke/core/request_router.h"
 #include "tyke/core/request_stub.h"
@@ -53,13 +53,12 @@ TEST_CASE("core: request setters are chainable and readable", "[core][request]")
 {
     auto request = Request::Acquire();
 
-    request->SetModule("m").SetRoute("/r").SetAsyncUuid("a").SetTimeout(1234).SetTopic("t");
+    request->SetModule("m").SetRoute("/r").SetAsyncUuid("a").SetTimeout(1234);
 
     CHECK(request->GetModule() == "m");
     CHECK(request->GetRoute() == "/r");
     CHECK(request->GetAsyncUuid() == "a");
     CHECK(request->GetTimeout() == 1234);
-    CHECK(request->GetTopic() == "t");
 
     // 默认消息类型是 kNone，SetMessageType 必须可改
     CHECK(request->GetMessageType() == MessageType::kNone);
@@ -290,110 +289,6 @@ TEST_CASE("core: stub expired entries are reclaimed", "[core][stub]")
 }
 
 // =========================================================================
-// PubSub
-// =========================================================================
-
-TEST_CASE("core: pubsub subscribe/unsubscribe basics", "[core][pubsub]")
-{
-    auto &ps                            = pubsub::GetGlobalPubSub();
-    const std::string topic             = "coretest/topic";
-    const pubsub::SubscriberOwner owner = 7001;
-
-    CHECK(ps.Subscribe(topic, "listener-1", owner));
-    CHECK(ps.IsSubscribed(topic, "listener-1"));
-    CHECK(ps.SubscriberCount(topic) == 1);
-
-    // 重复订阅是幂等的
-    CHECK(ps.Subscribe(topic, "listener-1", owner));
-    CHECK(ps.SubscriberCount(topic) == 1);
-
-    // 空参数必须拒绝
-    CHECK_FALSE(ps.Subscribe("", "x", owner));
-    CHECK_FALSE(ps.Subscribe(topic, "", owner));
-
-    ps.Unsubscribe(topic, "listener-1");
-    CHECK_FALSE(ps.IsSubscribed(topic, "listener-1"));
-    CHECK(ps.SubscriberCount(topic) == 0);
-
-    // 取消不存在的订阅是空操作
-    ps.Unsubscribe(topic, "nonexistent");
-}
-
-TEST_CASE("core: pubsub SnapshotIsStableAndCheap", "[core][pubsub][snapshot]")
-{
-    auto &ps                            = pubsub::GetGlobalPubSub();
-    const std::string topic             = "coretest/snapshot";
-    const pubsub::SubscriberOwner owner = 7002;
-
-    REQUIRE(ps.Subscribe(topic, "a", owner));
-    REQUIRE(ps.Subscribe(topic, "b", owner));
-
-    // 取快照：锁内只拷贝 shared_ptr，返回的是不可变集合
-    const auto snapshot = ps.SubscribersOf(topic);
-    REQUIRE(snapshot != nullptr);
-    CHECK(snapshot->size() == 2);
-
-    // 快照取出后，即使订阅表变化，快照内容**不变**（写时复制的核心保证）
-    REQUIRE(ps.Subscribe(topic, "c", owner));
-    CHECK(snapshot->size() == 2);          // 旧快照仍是 2
-    CHECK(ps.SubscriberCount(topic) == 3); // 实时值是 3
-
-    const auto fresh = ps.SubscribersOf(topic);
-    CHECK(fresh->size() == 3);
-
-    // 主题不存在时返回非 nullptr 的空集合（调用方不必判空指针）
-    const auto missing = ps.SubscribersOf("coretest/nonexistent-topic");
-    REQUIRE(missing != nullptr);
-    CHECK(missing->empty());
-
-    ps.UnsubscribeAll(owner);
-}
-
-TEST_CASE("core: pubsub UnsubscribeAll reclaims only that owner", "[core][pubsub]")
-{
-    auto &ps                            = pubsub::GetGlobalPubSub();
-    const std::string topic_a           = "coretest/topics/a";
-    const std::string topic_b           = "coretest/topics/b";
-    const pubsub::SubscriberOwner owner = 7101;
-    const pubsub::SubscriberOwner other = 7102;
-
-    REQUIRE(ps.Subscribe(topic_a, "topics/l1", owner));
-    REQUIRE(ps.Subscribe(topic_b, "topics/l2", owner));
-    REQUIRE(ps.Subscribe(topic_a, "topics/other", other));
-
-    const auto removed = ps.UnsubscribeAll(owner);
-    CHECK(removed == 2);
-
-    CHECK_FALSE(ps.IsSubscribed(topic_a, "topics/l1"));
-    CHECK_FALSE(ps.IsSubscribed(topic_b, "topics/l2"));
-    // 别人的订阅不能误伤
-    CHECK(ps.IsSubscribed(topic_a, "topics/other"));
-    CHECK(ps.SubscriberCount(topic_a) == 1);
-    CHECK(ps.SubscriberCount(topic_b) == 0);
-
-    // 幂等
-    CHECK(ps.UnsubscribeAll(owner) == 0);
-
-    ps.UnsubscribeAll(other);
-}
-
-TEST_CASE("core: pubsub kNoOwner is never bulk-reclaimed", "[core][pubsub]")
-{
-    auto &ps                = pubsub::GetGlobalPubSub();
-    const std::string topic = "coretest/topics/noowner";
-
-    // 进程级订阅（显式声明无归属）
-    REQUIRE(ps.Subscribe(topic, "topics/process-level", pubsub::kNoOwner));
-    CHECK(ps.SubscriberCount(topic) == 1);
-
-    // 用哨兵做批量清理必须是空操作，否则会误清所有进程级订阅
-    CHECK(ps.UnsubscribeAll(pubsub::kNoOwner) == 0);
-    CHECK(ps.SubscriberCount(topic) == 1);
-
-    ps.Unsubscribe(topic, "topics/process-level");
-}
-
-// =========================================================================
 // Context
 // =========================================================================
 
@@ -544,10 +439,10 @@ TEST_CASE("core: embedded mode routes internal logs to tyke's own sink", "[core]
 }
 
 // =========================================================================
-// 请求/元数据/发布订阅的补充用例
+// 请求/元数据的补充用例
 // =========================================================================
 
-TEST_CASE("core: preset msg_uuid survives synchronous Send/Subscribe encoding",
+TEST_CASE("core: preset msg_uuid survives synchronous Send encoding",
           "[core][request][uuid]")
 {
     // Send 会尝试建立真实连接并失败；这里只关心它在编码前是否改写了 UUID。
@@ -560,22 +455,6 @@ TEST_CASE("core: preset msg_uuid survives synchronous Send/Subscribe encoding",
         request->SetRoute("/r").SetMsgUuid(preset);
         Response response;
         (void) request->Send("tyke-no-such-server-uuid-preset", response, 50);
-        CHECK(request->GetMsgUuid() == preset);
-    }
-    SECTION("Subscribe")
-    {
-        auto request = Request::Acquire();
-        request->SetRoute("/r").SetMsgUuid(preset);
-        Response response;
-        (void) request->Subscribe("tyke-no-such-server-uuid-preset", "listener", "t", response, 50);
-        CHECK(request->GetMsgUuid() == preset);
-    }
-    SECTION("Unsubscribe")
-    {
-        auto request = Request::Acquire();
-        request->SetRoute("/r").SetMsgUuid(preset);
-        Response response;
-        (void) request->Unsubscribe("tyke-no-such-server-uuid-preset", "listener", "t", response, 50);
         CHECK(request->GetMsgUuid() == preset);
     }
 }
@@ -597,29 +476,6 @@ TEST_CASE("core: custom metadata cannot override reserved fields", "[core][metad
     CHECK_FALSE(decoded->GetMetadata("msg_uuid").has_value());
 }
 
-TEST_CASE("core: pubsub removes owner mapping once the subscriber has no topics",
-          "[core][pubsub]")
-{
-    auto &ps                   = pubsub::GetGlobalPubSub();
-    const std::string topic    = "regression/pubsub/orphan";
-    const std::string listener = "regression/listener/orphan";
-
-    REQUIRE(ps.Subscribe(topic, listener, 42));
-    CHECK(ps.SubscriberCount(topic) == 1);
-
-    ps.Unsubscribe(topic, listener);
-    CHECK(ps.SubscriberCount(topic) == 0);
-
-    // 归属映射已清理：用 kNoOwner 调 UnsubscribeAll(42) 无任何可清理项。
-    // （若映射残留，这条断言仍为 0，但下面的重新订阅不会把旧 owner 带回来。）
-    CHECK(ps.UnsubscribeAll(42) == 0);
-
-    // 重新订阅并指定新 owner，能正确归属。
-    REQUIRE(ps.Subscribe(topic, listener, 43));
-    CHECK(ps.UnsubscribeAll(43) == 1);
-    CHECK(ps.SubscriberCount(topic) == 0);
-}
-
 // =========================================================================
 // 传输层注入点（TransceiverProvider）
 // =========================================================================
@@ -638,7 +494,7 @@ namespace
             last_request = request;
             last_timeout = timeout_ms;
             has_callback = static_cast<bool>(callback);
-            return Status::Ok();
+            return next_result;
         }
 
         BoolResult SendAsync(std::string_view server_name, const std::vector<uint8_t> &request,
@@ -648,7 +504,7 @@ namespace
             last_server  = std::string(server_name);
             last_request = request;
             last_timeout = timeout_ms;
-            return Status::Ok();
+            return next_result;
         }
 
         int send_calls  = 0;
@@ -657,6 +513,8 @@ namespace
         std::vector<uint8_t> last_request;
         uint32_t last_timeout = 0;
         bool has_callback     = false;
+        /// @brief 下一次传输调用的返回值；默认成功，失败用例可注入带分类码的错误。
+        BoolResult next_result = Status::Ok();
     };
 } // namespace
 
@@ -917,4 +775,128 @@ TEST_CASE("core: Framework liveness and readiness follow Start/Shutdown", "[core
     (void) framework.Shutdown();
     CHECK_FALSE(framework.IsRunning());
     CHECK_FALSE(framework.IsReady());
+}
+
+// =========================================================================
+// 元数据保真：SDK 发送包装层的错误分类（PROTOCOL.md §5.2 / §6.2）
+// =========================================================================
+
+TEST_CASE("core: metadata wrapper preserves encode failure classification codes", "[core][metadata][fidelity]")
+{
+    auto fake           = std::make_shared<FakeTransceiver>();
+    const auto previous = TransceiverProvider::Override(fake);
+    struct Restore
+    {
+        std::shared_ptr<IpcTransceiver> old;
+        ~Restore() { (void) TransceiverProvider::Override(std::move(old)); }
+    } restore{previous};
+
+    // 非有限浮点值：编码失败分类为 EncodeFailed(18)，且不发出帧。
+    auto bad = Request::Acquire();
+    bad->SetRoute("/r");
+    bad->AddMetadata("bad", JsonValue{std::numeric_limits<double>::quiet_NaN()});
+
+    {
+        Response response;
+        const auto r = bad->Send("srv", response, 10);
+        CHECK_FALSE(r.has_value());
+        CHECK(r.error().code() == InternalErrorCode::kEncodeFailed);
+        CHECK(r.error().message().rfind("encode request failed", 0) == 0);
+    }
+    {
+        const auto r = bad->SendAsync("srv", 10);
+        CHECK_FALSE(r.has_value());
+        CHECK(r.error().code() == InternalErrorCode::kEncodeFailed);
+        CHECK(r.error().message().rfind("encode request failed", 0) == 0);
+    }
+    {
+        const auto r = bad->SendAsyncWithFuture("srv", 10);
+        CHECK_FALSE(r.has_value());
+        CHECK(r.error().code() == InternalErrorCode::kEncodeFailed);
+    }
+    CHECK(fake->send_calls == 0);
+    CHECK(fake->async_calls == 0);
+
+    // 超限（内容 > 1 MiB）：MessageTooLarge(20) 经包装层保留。
+    auto big = Request::Acquire();
+    big->SetRoute("/r");
+    big->SetContent(ContentType::kBinary, std::vector<uint8_t>(kMaxContentLen + 1, 0));
+    {
+        const auto r = big->SendAsync("srv", 10);
+        CHECK_FALSE(r.has_value());
+        CHECK(r.error().code() == InternalErrorCode::kMessageTooLarge);
+        CHECK(r.error().message().rfind("encode request failed", 0) == 0);
+    }
+    CHECK(fake->async_calls == 0);
+
+    // 响应包装层。
+    {
+        auto resp = Response::Acquire();
+        resp->AddMetadata("bad", JsonValue{std::numeric_limits<double>::infinity()});
+        resp->SetSendDataHandler([](ClientId, const std::vector<uint8_t> &) {
+            return true;
+        });
+        const auto r = resp->Send();
+        CHECK_FALSE(r.has_value());
+        CHECK(r.error().code() == InternalErrorCode::kEncodeFailed);
+        CHECK(r.error().message().rfind("encode response failed", 0) == 0);
+        CHECK_FALSE(resp->IsSent()); // 失败后允许重试发送
+    }
+    {
+        auto resp = Response::Acquire();
+        resp->AddMetadata("bad", JsonValue{std::numeric_limits<double>::infinity()});
+        resp->SetAsyncUuid("listener");
+        const auto r = resp->SendAsync();
+        CHECK_FALSE(r.has_value());
+        CHECK(r.error().code() == InternalErrorCode::kEncodeFailed);
+        CHECK(r.error().message().rfind("encode response failed", 0) == 0);
+        CHECK_FALSE(resp->IsSent());
+    }
+
+    // 传输层带分类码的失败经包装层保留（不被改写为未分类或固定码）。
+    fake->next_result = Status::Err(InternalErrorCode::kNotConnected, "pipe gone");
+    {
+        auto req = Request::Acquire();
+        req->SetRoute("/r");
+        Response response;
+        const auto r = req->Send("srv", response, 10);
+        CHECK_FALSE(r.has_value());
+        CHECK(r.error().code() == InternalErrorCode::kNotConnected);
+        CHECK(r.error().message() == "send request failed: pipe gone");
+    }
+    {
+        auto req = Request::Acquire();
+        req->SetRoute("/r");
+        const auto r = req->SendAsync("srv", 10);
+        CHECK_FALSE(r.has_value());
+        CHECK(r.error().code() == InternalErrorCode::kNotConnected);
+        CHECK(r.error().message() == "send request failed: pipe gone");
+    }
+    {
+        auto req = Request::Acquire();
+        req->SetRoute("/r");
+        const auto r = req->SendAsyncWithFunc("srv", [](const Response &) {
+        },
+                                              10);
+        CHECK_FALSE(r.has_value());
+        CHECK(r.error().code() == InternalErrorCode::kNotConnected);
+        CHECK(r.error().message() == "send request failed: pipe gone");
+    }
+    {
+        auto req = Request::Acquire();
+        req->SetRoute("/r");
+        const auto r = req->SendAsyncWithFuture("srv", 10);
+        CHECK_FALSE(r.has_value());
+        CHECK(r.error().code() == InternalErrorCode::kNotConnected);
+        CHECK(r.error().message() == "send request failed: pipe gone");
+    }
+    {
+        auto resp = Response::Acquire();
+        resp->SetAsyncUuid("listener");
+        const auto r = resp->SendAsync();
+        CHECK_FALSE(r.has_value());
+        CHECK(r.error().code() == InternalErrorCode::kNotConnected);
+        CHECK(r.error().message() == "send async failed: pipe gone");
+        CHECK_FALSE(resp->IsSent());
+    }
 }

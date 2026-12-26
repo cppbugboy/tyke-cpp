@@ -3,7 +3,7 @@
 Tyke 是一个 **C++17** 的本地 IPC 框架：Linux 走 **Unix 域抽象套接字 + epoll**；
 Windows 优先走 **AF_UNIX（Unix 域套接字，Windows 10 1803+）+ IOCP**，系统不支持时
 自动回退到 **命名管道 + IOCP**。
-提供同步请求-响应、即发即弃、回调、Future 四种发送模式，以及发布/订阅、请求存根、过滤器链、连接池。
+提供同步请求-响应、即发即弃、回调、Future 四种发送模式，以及请求存根、过滤器链、连接池。
 
 本目录是 **C++ 实现**；同一套二进制协议另有一份独立的 **Go 实现**
 （单独仓库，模块路径 `github.com/cppbugboy/tyke-go`），两端可跨语言互通。
@@ -28,7 +28,7 @@ Windows 优先走 **AF_UNIX（Unix 域套接字，Windows 10 1803+）+ IOCP**，
 - **并发模型**：单队列线程池（FIFO + 自动扩缩容）、多级时间轮（O(1) 定时器）、
   Request/Response 对象池。
 - **架构特性**：路由器 + 过滤器链（洋葱模型）、请求存根（异步回调 / Future 超时清理）、
-  发布/订阅表、上下文体系（取消 / 超时 / 值传递）、可注入传输层（测试友好）。
+  上下文体系（取消 / 超时 / 值传递）、可注入传输层（测试友好）。
 
 ---
 
@@ -42,7 +42,7 @@ cmake --build build -j
 # 2. 起完整功能服务端（终端 A）
 ./build/examples/tyke_server -addr tyke_demo_server
 
-# 3. 跑客户端（终端 B）：四种发送模式 + 发布订阅
+# 3. 跑客户端（终端 B）：四种发送模式
 ./build/examples/tyke_client -addr tyke_demo_server -listener tyke_demo_client all
 
 # 4. 跑测试（Linux / 单配置生成器）
@@ -110,7 +110,7 @@ tyke-cpp/
 │   │   │                       # 协议长度上限、日志宏
 │   │   ├── component/          # 线程池、时间轮、对象池、Context
 │   │   ├── protocol/           # 协议层：帧/分片/批量/帧消费者（字节 ↔ 逻辑消息）
-│   │   ├── core/               # 业务层：路由/过滤/分发/stub/pubsub/framework/编解码
+│   │   ├── core/               # 业务层：路由/过滤/分发/stub/framework/编解码
 │   │   └── ipc/                # 传输层 + 门面：客户端、服务端、连接池、平台 I/O
 │   │                           # （ipc_internal_platform.h / ipc_dispatch_queue.h /
 │   │                           #  protocol/frame_pipeline.h 是内部头，不随安装导出）
@@ -119,8 +119,8 @@ tyke-cpp/
 │       └── ipc/                # ipc_platform_win.cpp / ipc_platform_win_afunix.cpp /
 │                               # ipc_platform_linux.cpp（只搬字节，不解析协议）
 ├── examples/
-│   ├── server/                 # 完整功能服务端（Framework + 路由 + 过滤器 + pubsub）
-│   ├── client/                 # 完整功能客户端（四种发送模式 + 发布订阅）
+│   ├── server/                 # 完整功能服务端（Framework + 路由 + 过滤器）
+│   ├── client/                 # 完整功能客户端（四种发送模式）
 │   ├── echo_server/            # ipc 层回显服务端
 │   ├── echo_client/            # 回显客户端（长连接 / 短连接 / 大消息）
 │   ├── common/                 # 参数解析、Ctrl+C、传输选择（transport.h）
@@ -133,13 +133,14 @@ tyke-cpp/
 └── third_party/                # fmt / nlohmann-json / spdlog（header-only）
 ```
 
-> `tests/_gobin/` 由 `run_all.py` 自动生成（把 Go 侧对拍程序编译成 exe），属构建产物，已加入 `.gitignore`。
+> `run_all.py` 把 Go 侧对拍程序编译到系统临时目录下的 `tyke_runall_gobin/`（不在仓库树内），
+> 不产生仓库内构建产物；旧版文档提到的 `tests/_gobin/` 已废弃。
 
 ### 3.1 分层与依赖方向（单向，由 `tests/arch_guard.py` 上锁）
 
 ```
 common  ──▶  protocol  ──▶  ipc(传输+门面)  ──▶  core(业务)
-   （跨层词汇）   （字节↔消息）      （只搬字节）        （路由/订阅/存根）
+   （跨层词汇）   （字节↔消息）      （只搬字节）        （路由/存根）
 ```
 
 - **传输层不再解析协议**：平台文件（IOCP/epoll/命名管道/AF_UNIX）只读写字节，
@@ -150,8 +151,7 @@ common  ──▶  protocol  ──▶  ipc(传输+门面)  ──▶  core(业�
 - **业务层不认识传输实例**：`core` 的公开头只用 common 的词汇
   （`ClientId` / `ConsumeResult` / `ByteRecvCallback`），发送走 common 的
   传输钩子；唯一例外是 `core/framework.h`（它负责进程级服务端的启停）。
-- 违反上述任一方向的改动会让 `arch_guard.py` 直接失败（现有 26 项检查，
-  覆盖 C++ / Go / Rust 三套实现）。
+- 违反上述任一方向的改动会让 `arch_guard.py` 直接失败（当前检查项数见 `python tyke-cpp/tests/arch_guard.py` 输出的“架构回归检查通过（N 项）”，覆盖 C++ / Go / Rust 三套实现与 `PROTOCOL.md` 漂移检查）。
 
 ---
 
@@ -159,9 +159,9 @@ common  ──▶  protocol  ──▶  ipc(传输+门面)  ──▶  core(业�
 
 | 模块 | 目录 | 主要内容 |
 |---|---|---|
-| **common** | `tyke/common/` | 协议常量（魔数、消息类型 0–12、头大小 28B）、`ProtocolHeader`、**业务状态码** `StatusCode`（0–12，含 `IsRetryableStatus`，唯一上线路的错误码）、**内部错误码** `InternalErrorCode` + `Result<T>/Status`（见 §4.1）、UUID / 时间戳 / 服务名校验、日志宏 |
+| **common** | `tyke/common/` | 协议常量（魔数、消息类型 0–8、头大小 28B）、`ProtocolHeader`、**业务状态码** `StatusCode`（0–12，含 `IsRetryableStatus`，唯一上线路的错误码）、**内部错误码** `InternalErrorCode` + `Result<T>/Status`（见 §4.1）、UUID / 时间戳 / 服务名校验、日志宏 |
 | **component** | `tyke/component/` | `ThreadPool`（单队列 FIFO + 自动扩缩容）、`TimingWheel`（多级时间轮）、`ObjectPool`/`PooledPtr`、`Context` 体系（`CancelContext` / `TimerContext` / `ValueContext`） |
-| **core** | `tyke/core/` | `Framework`（生命周期）、`RequestRouter`/`ResponseRouter` + 过滤器链、`dispatcher`（洋葱模型分发）、`request_stub`（回调 / Future 与超时清理）、`pubsub`、`DataProc`（编解码）、`transceiver`（可注入传输层） |
+| **core** | `tyke/core/` | `Framework`（生命周期）、`RequestRouter`/`ResponseRouter` + 过滤器链、`dispatcher`（洋葱模型分发）、`request_stub`（回调 / Future 与超时清理）、`DataProc`（编解码）、`transceiver`（可注入传输层） |
 | **ipc** | `tyke/ipc/` | `IpcConnection`（单连接）、`IpcClient`（静态发送）、`IpcServer`（PIMPL，平台多态）、`frame::FrameParser`（帧 / 分片 / 批量）、`frame::FragmentReassembler`（分片重组，四端共用）、`ConnectionPool` |
 
 **关键类型**
@@ -170,7 +170,7 @@ common  ──▶  protocol  ──▶  ipc(传输+门面)  ──▶  core(业�
   `Shutdown` 原子防重入，关闭顺序固定：**定时器 → 时间轮 → 线程池 → IPC 服务端 → 连接池工厂 → 日志**（顺序不可调，见本 README §10 注意事项）。
 - `tyke::Request`：`Acquire()` 从对象池取。四种发送模式：
   `Send`（同步）、`SendAsync`（即发即弃）、`SendAsyncWithFunc`（回调）、
-  `SendAsyncWithFuture`（`std::future<Response>`）；发布/订阅用 `Subscribe` / `Unsubscribe` / `PublishContent`。
+  `SendAsyncWithFuture`（`std::future<Response>`）。
 - `tyke::Response`：`SetResult` / `SetContent` / `Send`（经连接回写）/ `SendAsync`（发到 `async_uuid`）；
   `is_send` 原子标志防重复发送。
 - `tyke::ReadLoopResult`：`ReadLoop` 的返回值，用 `status()` / `IsPeerClosed()` / `IsClosedByLocal()` /
@@ -245,8 +245,12 @@ cmake --build build_linux -j
 | `TYKE_BUILD_EXAMPLES` | 顶层构建时 ON | 构建 `examples/` |
 | `TYKE_BUILD_TESTS` | 顶层构建时 ON | 构建 `tests/` 并注册 ctest |
 | `BUILD_SHARED_LIBS` | OFF | 构建共享库 |
-| `BUILD_BOTH_LIBS` | OFF | 同时产出 `tyke_static` 与 `tyke_shared` |
+| `BUILD_BOTH_LIBS` | OFF | 同时产出静态库与共享库（Windows 上文件名 `tyke_static.lib` / `tyke_shared.lib` + `tyke_shared.dll`，避免同名冲突） |
 | `TYKE_INSTALL_THIRD_PARTY_HEADERS` | ON | 安装时随包带上 fmt/nlohmann/spdlog/expected 头 |
+| `CMAKE_INSTALL_INCLUDEDIR` / `CMAKE_INSTALL_LIBDIR` | GNUInstallDirs 默认 | 安装头文件/库目录；`install`、导出目标、`find_package` 与 `tyke.pc` 均使用同一组变量 |
+
+支持平台：Windows（AF_UNIX 或命名管道）与 Linux（epoll）。其他平台在配置阶段直接报错；
+`epoll` 实现仅在 `CMAKE_SYSTEM_NAME STREQUAL "Linux"` 时编译。
 
 ### 5.4 作为三方库接入
 
@@ -255,14 +259,33 @@ cmake --install build_vs --prefix /opt/tyke --config Release
 ```
 
 ```cmake
-find_package(tyke 1.0 CONFIG REQUIRED)
+find_package(tyke 1.1 CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE tyke::tyke)   # 自动带上 Threads 与第三方头路径
 ```
 
-也可以 `add_subdirectory(tyke-cpp)` —— 两种方式拿到的 target 名都是 `tyke::tyke`。
-还提供了 `tyke.pc`：`pkg-config --cflags --libs tyke`（静态链接时加 `--static`，
-它会把线程库一并带上）。`tyke` 不再把 `FMT_HEADER_ONLY` 作为 PUBLIC 定义传播给
-宿主——那是 tyke 自己的构建细节，宿主可以自由选择 fmt 的用法。
+目标名与兼容安排：
+
+| 构建形态 | 导入/导出 target | 说明 |
+|---|---|---|
+| 默认（单库） | `tyke::tyke` | `BUILD_SHARED_LIBS` 决定静态或共享 |
+| `BUILD_BOTH_LIBS=ON` | `tyke::tyke_static`、`tyke::tyke_shared` | 稳定名，按形态区分；`tyke::tyke_shared` 带 `TYKE_USING_DLL` |
+| `BUILD_BOTH_LIBS=ON` | `tyke::tyke` | 兼容转发到 `tyke::tyke_static`（INTERFACE IMPORTED），旧调用方无需改动 |
+
+也可以 `add_subdirectory(tyke-cpp)` —— 两种方式拿到的 target 名一致（`tyke::tyke`，双库时另有
+`tyke::tyke_static` / `tyke::tyke_shared`）。
+
+`tyke.pc` 的 `prefix` 使用 `${pcfiledir}` 相对路径（默认 `${pcfiledir}/../..`），整个安装前缀
+可以整体搬迁后直接使用，无需重新配置；自定义 `CMAKE_INSTALL_LIBDIR`（如 `lib64`）时
+`libdir` 与 `includedir` 随安装导出保持一致，非默认 libdir 下的 `find_package` 需通过
+`-Dtyke_DIR=<prefix>/<libdir>/cmake/tyke` 定位。`Cflags` 带有 `-DTYKE_VERSION_MAJOR/MINOR/PATCH`
+供宿主 `tyke/common/version.h` 拼接 `TYKE_VERSION_STRING`；静态链接时 `pkg-config --static`
+通过 `Libs.private: -pthread` 带上线程库（Windows/MSVC 下为空）。
+
+`tyke` 不再把 `FMT_HEADER_ONLY` 作为 PUBLIC 定义传播给宿主——那是 tyke 自己的构建细节。
+宿主若已使用 fmt/spdlog，请采用标准用法之一：定义 `FMT_HEADER_ONLY` 后先包含 `<fmt/...>` 再包含
+spdlog（tyke 内部同样按 header-only 使用）；或先包含 spdlog 再包含 fmt。若宿主在未定义
+`FMT_HEADER_ONLY` 时先包含顶格 `<fmt/format.h>`、后包含使用 bundled fmt 的 spdlog，
+会出现 fmt 符号缺失（上游 spdlog/fmt 的头顺序限制，与是否链接 tyke 无关）。
 
 ---
 
@@ -287,8 +310,8 @@ target_link_libraries(my_app PRIVATE tyke::tyke)   # 自动带上 Threads 与第
 
 | 程序 | 参数 | 说明 |
 |---|---|---|
-| `tyke_server` | `-addr <服务名>` | 完整功能服务端：路由分组 + 过滤器链、同步/异步/超时、响应路由器、发布订阅、连接回调与主动推送 |
-| `tyke_client` | `-addr <服务名> -listener <本端监听名> [sync\|json\|missing\|timeout\|async\|callback\|future\|pubsub\|all]` | 客户端：四种发送模式 + 发布订阅 |
+| `tyke_server` | `-addr <服务名>` | 完整功能服务端：路由分组 + 过滤器链、同步/异步/超时、响应路由器、连接回调与主动推送 |
+| `tyke_client` | `-addr <服务名> -listener <本端监听名> [sync\|json\|missing\|timeout\|async\|callback\|future\|all]` | 客户端：四种发送模式 |
 | `tyke_echo_server` | `-addr <服务名> -max-conn <N> -io-threshold <N> -io-max <N> -transport auto\|afunix\|pipe` | ipc 层回显服务端（连接/断开/身份回调），启动时打印实际传输与 worker 数 |
 | `tyke_echo_client` | `-addr <服务名> -mode long\|short\|large -count <N> -transport auto\|afunix\|pipe` | 长连接 / 短连接 / 大消息（64 KiB 分片），启动时打印实际传输 |
 | `tyke_batch_server` | `-addr <服务名>` | 批量帧服务端（逐条回调子消息） |
@@ -346,7 +369,7 @@ target_link_libraries(my_app PRIVATE tyke::tyke)   # 自动带上 Threads 与第
 | `tyke_codec_test` | 帧、分片、批量、编解码三态语义、编码侧上限拒绝 |
 | `tyke_utils_test` | UUID / 时间戳 / 临时目录 / 服务名校验 |
 | `tyke_component_test` | 对象池 / 线程池 / 时间轮 |
-| `tyke_core_test` | Request/Response / 路由 / stub / pubsub / Context / 日志 |
+| `tyke_core_test` | Request/Response / 路由 / stub / Context / 日志 |
 | `tyke_ipc_test` | 真实传输上的端到端（含 ReadLoop 五态、坏帧恢复、空消息、分片校验） |
 | `tyke_pool_test` | 连接池（上限口径、空闲回收、并发） |
 | `tyke_arch_test` | 架构约束（Context 单例、协议布局、池化） |
@@ -358,15 +381,78 @@ target_link_libraries(my_app PRIVATE tyke::tyke)   # 自动带上 Threads 与第
 ### 6.3 全量测试（含 Go 侧与跨语言）
 
 ```bash
-python tyke-cpp/tests/run_all.py                  # 全部套件
+python tyke-cpp/tests/run_all.py                  # 全部套件（本地分组模式）
 python tyke-cpp/tests/run_all.py --only cpp       # 只跑 C++ 单测
 python tyke-cpp/tests/run_all.py --only cross     # 只跑跨语言（需 tyke-go 侧可编译）
 python tyke-cpp/tests/run_all.py --only examples  # 只跑示例冒烟
 ```
 
-`--only` 可选 `arch` / `fmt` / `tidy` / `cpp` / `san` / `go` / `rust` / `rust-lint` / `rust-san` /
-`examples` / `cross` / `wire` / `rust-cross` / `stress` / `chaos` / `soak`，可重复使用。
-脚本会等待对端真正可连接（而不是固定 sleep），并把 Go 对拍程序编译到 `tests/_gobin/`。
+`--only` 可选（可重复）：`arch` / `fmt` / `tidy` / `cpp` / `san` / `cpp-ubsan` / `cpp-tsan` /
+`go` / `rust` / `rust-lint` / `rust-san` / `examples` / `cross` / `wire` / `rust-cross` /
+`matrix` / `fuzz-smoke` / `perf-baseline` / `stress` / `chaos` / `soak` / `soak-long` /
+`win-afunix` / `win-pipe`。
+
+脚本会等待对端真正可连接（而不是固定 sleep）；Go 对拍/示例程序编译到系统临时目录
+（`tyke_runall_gobin`），不污染仓库。
+
+#### 6.3.1 内网联合验收入口（三侧源码目录或产物路径）
+
+```bash
+# 三侧源码目录：按"当前另一侧支持版本 + 候选侧"跑完整计划矩阵并输出报告
+python tyke-cpp/tests/run_all.py --joint --strict \
+    --cpp-dir ../tyke-cpp --go-dir ../tyke-go --rust-dir ../tyke-rust \
+    --candidate rust-0.2.0 --report-dir /tmp/tyke-accept
+
+# 只给某一侧产物路径（该侧任务内部要求/版本由产物自身证明；源码级门禁记 blocked）
+python tyke-cpp/tests/run_all.py --joint --strict \
+    --cpp-artifacts /path/to/tyke-cpp-build --go-artifacts /path/to/go-bins \
+    --rust-artifacts /path/to/rust-target --report-dir /tmp/tyke-accept
+
+# 带豁免（只能豁免"必测未运行"，不能豁免失败/wire 分歧）
+python tyke-cpp/tests/run_all.py --joint --strict --exemptions exemptions.json ...
+```
+
+- **模式**：不带 `--strict/--joint` 是本地分组模式（只有失败返回非零，缺工具按跳过）。
+  带 `--strict`（或 `--joint`）是严格/发布模式：当前平台的必测组必须全部产生结果，
+  必测项未运行、wire 三方 runner 不齐或出现分歧、豁免无效、必测驱动脚本被移除都会返回 `1`。
+- **区分四类结果**：`failed`（失败，不可豁免）→ 非零；`required_not_run`（必测未运行/被
+  blocked 且组内无 pass）→ 非零，除非有有效豁免；`optional_skipped`（可选工具缺失，如
+  `clang-format`/`cargo-fmt`）→ 不判失败；`blocked`（平台/产物路径不满足，如仅给产物的
+  sanitizer、非 Linux 的 UBSan/TSan）→ 报告显式列出，严格模式下必测组只有 blocked 视为未运行。
+- **平台必测组**：
+  - 两平台：`arch` `cpp` `san` `go` `rust` `rust-lint` `rust-san` `examples` `cross`
+    `rust-cross` `wire` `matrix` `fuzz-smoke` `perf-baseline` `stress` `chaos` `soak-long`；
+  - 仅 Linux：`cpp-ubsan` `cpp-tsan`（Windows/MSVC 记 not_applicable）；
+  - 仅 Windows：`win-afunix` `win-pipe`（Linux 记 not_applicable）；
+  - 可选组（缺工具可跳过）：`fmt` `tidy`（缺 clang-format/clang-tidy）；
+    `soak` 保留 90s 本地快跑，必测长跑用 `soak-long`（默认 600s，可用 `--long-soak-seconds` 覆盖）。
+- **豁免文件**（JSON 列表或 `{"exemptions":[...]}`）每条必须有 `group`/`owner`/`ticket`/`expires`
+  （`YYYY-MM-DD`，UTC，过期或格式错即无效）；未知分组、重复豁免、对 `wire` 的豁免都是错误；
+  `items` 可选（仅用于说明范围）。只对当前平台必测组的 `required_not_run` 生效。
+- **报告**（`--report-dir`）：`report.json`（逐项状态、分组汇总、版本/工具链/制品指纹、
+  wire 摘要、后端证明、性能基线、豁免与判定）、`report.md`（验收摘要）、`logs/`（失败项
+  完整日志）、`wire_report.json`、`wire_summary.json`、`backend_proofs.json`、
+  `perf_baseline.json`、`versions.json`。每侧版本记录 SDK 版本（C++ `CMakeLists.txt`、
+  Go 构建注入的 `TYKE_VERSION`、Rust workspace version）、协议版本常量、编译器/工具链
+  版本与关键产物 sha256；取不到的写 `blocked:...` 不猜测。
+- **性能基线回归阈值**：`--perf-baseline-file baseline.json`（格式即 `perf_baseline.json`，
+  可加 `min_ratio` 默认 0.5），任一指标低于 `value * ratio` 判定失败。
+- **Windows 后端实例证明**：`win-afunix` / `win-pipe` 对 C++/Go/Rust 逐侧启动真实服务端，
+  用 `-transport afunix|pipe` 强制后端，读取服务端/客户端 `transport=` 行并核对内核对象
+  （AF_UNIX 套接字文件存在且可裸连接、无管道；pipe 管道存在、无套接字文件）；本机 Winsock
+  不支持 AF_UNIX 时记 `unverified`（blocked），不伪装通过。
+
+新增/修订套件一览：
+
+| 套件 | 内容 |
+|---|---|
+| `cpp-ubsan` / `cpp-tsan` | Linux 上 `-DTYKE_SANITIZE=undefined|thread` 独立构建 + ctest（不含 perf）；Windows MSVC 记 N/A |
+| `san` / `cpp-ubsan` / `cpp-tsan` 构建参数 | Linux 上额外传 `-DCMAKE_C_FLAGS_RELEASE=-O1 -DNDEBUG`、`-DCMAKE_CXX_FLAGS_RELEASE=-O1 -DNDEBUG`（gcc 9 在 `-O3` + sanitizer 下编译大量 fmt 模板 TU 单文件可耗十几分钟；`-O1` 不改变检测语义）；Windows/MSVC 保持默认 |
+| `fuzz-smoke` | C++ `TYKE_BUILD_FUZZERS_SMOKE=ON` 三个固定种子目标 + Go `go test -run ^Fuzz` 种子 + Rust `fuzz_smoke` 示例 2048 输入 |
+| `perf-baseline` | 采集 C++ `tyke_perf_test` 指标、Go 4 个 Benchmark（ns/op）、Rust echo 200 条墙钟；写 `perf_baseline.json` 并可做阈值回归 |
+| `matrix` | C++/Go/Rust 服务端 × 客户端共 9 组长连接 echo（Rust 客户端无 `-count`，固定 20 条） |
+| `win-afunix` / `win-pipe` | Windows 强制后端的逐侧实例证明 + 该后端上的 9 组矩阵 |
+| `soak-long` | `chaos_soak.py --only soak --seconds <N>`（默认 600s） |
 
 C++ 侧的三个质量门禁各自可以单独跑，工具不在 PATH 上时按"跳过"处理而不是失败：
 
@@ -383,6 +469,15 @@ python tyke-cpp/tests/run_all.py --only san   # -DTYKE_SANITIZE=address 构建 +
 | `san` | 独立 `build_test/asan` 目录，ASan 下跑除 `tyke_perf_test` 外的全部 ctest | 工具链不支持时构建即失败 |
 | `rust-lint` | `cargo clippy --workspace --all-targets -D warnings` + `cargo fmt --all -- --check`；`undocumented_unsafe_blocks = "deny"` 要求每个 `unsafe` 块带 `// SAFETY:` 注释 | 跳过（无 cargo 时） |
 | `rust-san` | `RUSTC_BOOTSTRAP=1 RUSTFLAGS="-Zsanitizer=address"` 下 `cargo test --workspace`（含泄漏检测），随后 `cargo miri test` 跑 `tyke-common` / `tyke-protocol` | ASan 需要工具链自带运行时（Windows 自动拼 MSVC 运行时 PATH）；Miri 未安装时跳过并写明原因 |
+
+> Linux 上 sanitizer 构建（`asan` / `cpp-ubsan` / `cpp-tsan`）自动加
+> `-DCMAKE_C_FLAGS_RELEASE=-O1 -DNDEBUG`、`-DCMAKE_CXX_FLAGS_RELEASE=-O1 -DNDEBUG`
+> （gcc 9 在 `-O3` + 插桩下编译大量 fmt 模板 TU 可耗十几分钟，`-O1` 不改变检测语义），
+> 并把 `cmake --build --parallel` 限制为 `min(4, cpu//2)`（可用 `TYKE_CMAKE_JOBS` 覆盖）。
+> 若 host 的 `/etc/ld.so.preload` 注入了系统库（如麒麟 V10 的 `libzfsxpreload.so`），
+> ASan 运行时会因加载顺序直接 abort，驱动器检测到后自动把本工具链的 `libasan.so`
+> 前置到 `LD_PRELOAD`；`cpp-tsan` 若因 host 工具链缺少 `libtsan_preinit.o`
+> （libtsan 与 gcc 版本不匹配）无法链接，该项显式记 `blocked`（环境限制，未验证）。
 
 > `tidy_check.py` 用**合成的编译 flags**（与 `tyke/CMakeLists.txt` 的宏一致）而不是
 > `compile_commands.json`：Windows 默认的 Visual Studio 多配置生成器不产出编译数据库，
@@ -470,7 +565,7 @@ tyke::App().SetOptions(options);
   `tykeConfig.cmake` 会把它们一并带进 `INTERFACE` 头路径；若改宿主已提供同版本头，
   用 `TYKE_INSTALL_THIRD_PARTY_HEADERS=OFF` 关掉。
 - **协议版本**：`ProtocolHeader::reserved[0]` 承载版本号（当前 `1`），必须**严格等于**当前版本；
-  其它值（包括未版本化的 `0`）由服务端主动回 `StatusCode::kVersionMismatch(14)`，而不是静默丢帧让对端超时。
+  其它值（包括未版本化的 `0`）由服务端主动回 `StatusCode::kVersionMismatch(10)`（版本不兼容；详见根目录 `PROTOCOL.md` §3），而不是静默丢帧让对端超时。
 - **跨语言**：与 Go 实现（`github.com/cppbugboy/tyke-go`）逐字节兼容（28B 头、魔数、消息类型、分片/批量帧、
   严格的分片连续性校验全部同步）。元数据 JSON 的**键序**两端不同（C++ 按字母序、Go 按声明序），
   语义等价——所以**不要用整条消息的哈希做跨语言一致性校验**，要解析后逐字段比。
@@ -497,27 +592,6 @@ auto future = req->SendAsyncWithFuture(server_uuid);
 if (future) {
     auto resp = future->get();   // std::future<Response>
 }
-```
-
-发布/订阅：
-
-```cpp
-tyke::Response ack;
-req->Subscribe(server_uuid, my_listener_uuid, "topic/orders", ack);
-req->PublishContent(server_uuid, "topic/orders", tyke::ContentType::kJson, payload);
-req->Unsubscribe(server_uuid, my_listener_uuid, "topic/orders", ack);
-```
-
-事件处理器：按 topic 注册，全局处理器只兜底。
-
-```cpp
-// 全局处理器：所有"没有专属处理器"的 topic 走这里。
-tyke::data_handler::SetGlobalEventHandler(
-    [](const std::string& topic, const std::vector<uint8_t>& content) { /* ... */ });
-
-// 按 topic 注册（精确匹配；重复注册覆盖；传空函数即注销）。
-tyke::data_handler::SubscribeEventHandler("topic/orders",
-    [](const std::string& topic, const std::vector<uint8_t>& content) { /* ... */ });
 ```
 
 运行指标导出（回调式，不绑定后端；框架每 5 秒推送一次）：

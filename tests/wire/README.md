@@ -11,19 +11,22 @@
 
 | 文件 | 作用 |
 |---|---|
-| `wire/cases.json` | 用例集（人类可读，唯一来源） |
-| `tests/wire_driver.py` | 驱动器：跑三个 runner，比对结论 |
-| `tests/wire_runner.cpp` | C++ runner（判定来自 `DataProc::DecodeRequest`） |
-| `tyke-go/cmd/wire_runner` | Go runner（判定来自 `core.DecodeRequest`） |
-| `tyke-rust/crates/protocol/examples/wire_runner.rs` | Rust runner（判定来自 `tyke_protocol::Message::decode`） |
+| `wire/cases.json` | 解码字节对拍用例集（人类可读，唯一来源，共 39 条） |
+| `wire/semantic_cases.json` | 语义往返用例集（encode/decode/re-encode，共 46 条，覆盖三侧互为收发方） |
+| `tests/wire_driver.py` | 驱动器：跑三个 runner，比对结论（默认解码对拍；`--semantic` 语义对拍） |
+| `tests/wire_runner.cpp` | C++ runner（`decode` 判定来自 `DataProc::DecodeRequest`；`semantic` 经 Request/Response 业务对象再编码） |
+| `tyke-go/cmd/wire_runner` | Go runner（`decode` 判定来自 `core.DecodeRequest`；`semantic` 经 `core` Request/Response 业务对象再编码） |
+| `tyke-rust/crates/protocol/examples/wire_runner.rs` | Rust 解码 runner（判定来自 `tyke_protocol::Message::decode`） |
+| `tyke-rust/crates/core/examples/semantic_runner.rs` | Rust semantic runner（经 `tyke_core` Request/Response 再编码） |
 
 ## CLI 契约（三个 runner 必须逐字一致）
 
 ```
 wire_runner decode --hex <HEX>
+wire_runner semantic --hex <HEX>
 ```
 
-输出单行 JSON：
+`decode` 输出单行 JSON：
 
 ```json
 {"outcome":"ok","consumed":47,"discard":0,"msg_type":1,
@@ -38,6 +41,20 @@ wire_runner decode --hex <HEX>
 - `*_fnv`：FNV-1a 64，算在**输入缓冲的原始切片**上（不做重新序列化）。
   这样 Go 的 JSON HTML 转义（`<>&` → `\u003c…`）、浮点格式化差异都不会干扰比对。
 - `reason` 只给人看，**不参与比较**。
+- stdout 只输出结果 JSON（C++ runner 启动时关闭 spdlog 日志，且 `reason` 中的非 ASCII
+  原始字节转义为 `\u00XX`；驱动器也按“从末尾向前找第一个 JSON 对象”解析，容忍日志行交错）。
+
+`semantic`（PROTOCOL.md §6）按线协议头 `msg_type` 选方向（5–8 为 Response，其余为
+Request），用真实解码器解码，经 Request/Response 业务对象再用真实编码器编码，输出单行 JSON：
+
+```json
+{"outcome":"ok","msg_type":1,"consumed":47,"discard":0,"reencoded_hex":"…"}
+{"outcome":"encode_failed","msg_type":1,"consumed":47,"discard":0,"encode_error_code":18,"encode_error_reason":"…"}
+{"outcome":"invalid","msg_type":1,"consumed":0,"discard":47,"reason":"…"}
+{"outcome":"incomplete","msg_type":0,"consumed":0,"discard":0}
+```
+
+退出码：0 正常；2 用法错误；3 hex 非法。
 
 ## 用法
 
@@ -50,6 +67,21 @@ python tyke-cpp/tests/wire_driver.py \
 ```
 
 单个用例失败时会打印三方的完整输出，便于一眼定位是谁跑偏。
+
+语义对拍（encode/decode/re-encode 往返与 C++/Go/Rust 互为收发方）：
+
+```bash
+python tyke-cpp/tests/wire_driver.py --semantic --strict \
+    --cpp tyke-cpp/build_msvc/tests/Release/tyke_wire_runner.exe \
+    --go  tyke-cpp/tests/_gobin/wire_runner.exe \
+    --rust tyke-rust/target/debug/examples/semantic_runner.exe
+```
+
+`--semantic` 用 `--cpp/--go/--rust` 指定的 runner 跑 `semantic` 子命令，逐个用例检查三侧
+`outcome/consumed/discard/msg_type` 一致，并对 `reencoded_hex` 按 PROTOCOL.md §6.3 的语义
+比较规则（字段逐项、整数精确、浮点 binary64 数值相等、null≠缺失、保留键并集）对拍源值与
+目标值；`pair` 用例还会把发送方再编码的字节喂给接收方实现，双向验证跨语言转发。`run_all.py`
+的 wire 套件在 `--strict`/`--joint` 下会要求该语义对拍报告三方齐全且通过。
 
 ## 用例格式
 
@@ -103,6 +135,7 @@ if !utf8.Valid(metaBytes) {
 | `ok_binary_content_invalid_utf8` | `ok` | **内容段是二进制**，非法 UTF-8 必须照收（只有元数据要求 UTF-8） |
 | `meta_invalid_utf8_in_key` | `invalid`, discard 35 | 非法字节出现在**键名**上，同样拒收 |
 
-现在 24 条用例三方结论完全一致，无 `known_divergence`。
+现在 39 条解码用例三方结论完全一致，无 `known_divergence`；另有 46 条语义往返用例
+（`wire/semantic_cases.json`）在三侧互为收发方下一致。
 `known_divergence` 机制仍保留：将来若再发现分歧，可先标注、不阻塞 CI，
 但必须在修好后删除标注并回填 `expect`。

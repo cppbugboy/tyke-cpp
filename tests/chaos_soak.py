@@ -13,7 +13,7 @@
 chaos（每个都是"制造故障 → 观察不变量"）：
 
   client-killed        客户端在建连/收发中途被强杀 → 服务端必须回收该连接的
-                       stub 与订阅，且不崩
+                       stub 与每连接状态，且不崩
   server-killed        服务端被强杀 → 客户端必须在有限时间内报错返回（而不是
                        永远阻塞），且之后能重新连上
   server-restart       服务端重启后同名监听立即可用（Windows 管道 / Linux
@@ -368,7 +368,9 @@ def go_exe(go_bin: str, pkg: str) -> str:
     os.makedirs(out_dir, exist_ok=True)
     name = os.path.basename(pkg)
     out = os.path.join(out_dir, name + (".exe" if IS_WIN else ""))
-    rc, log = run([go_bin, "build", "-o", out, pkg], cwd=TYKE_GO, timeout=900)
+    # 同 run_all.go_tool：非 git 工作区禁用 VCS 戳记，避免上层残留 .git 触发
+    # "error obtaining VCS status: exit status 128"。
+    rc, log = run([go_bin, "build", "-buildvcs=false", "-o", out, pkg], cwd=TYKE_GO, timeout=900)
     if rc != 0:
         raise RuntimeError(f"go build {pkg} failed:\n{log}")
     _GO_BIN_CACHE[pkg] = out
